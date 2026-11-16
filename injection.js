@@ -1,6 +1,6 @@
 (() => {
   "use strict";
-  const version = "70";
+  const version = "71";
   const connectInfo = __CONNECT_INFO__;
   const helperConfig = __HELPER_CONFIG__;
   window.__CODEX_DICTATION_CONNECT_INFO__ = connectInfo;
@@ -23,6 +23,9 @@
       provider: "Service provider",
       aliyun: "Aliyun DashScope · qwen3-asr-flash-realtime",
       volcengine: "Volcengine · Doubao BigModel Streaming",
+      doubao: "Doubao IME · unofficial ASR",
+      doubaoNote: "Registers an anonymous device automatically; no API key needed. This is a reverse-engineered protocol, may break at any time, and the first text usually takes 1–2 seconds. It has no dictionary/hotword field.",
+      doubaoNoKey: "No API key needed",
       endpoint: "Workspace ID",
       resource: "Resource ID",
       apiKey: "API key",
@@ -76,6 +79,9 @@
       provider: "服务商",
       aliyun: "阿里云 DashScope · qwen3-asr-flash-realtime",
       volcengine: "火山引擎 · 豆包大模型双向流式",
+      doubao: "豆包输入法 · 非官方 ASR",
+      doubaoNote: "自动注册匿名设备，不需要 API Key。协议来自逆向，可能随时失效；首字通常要等 1–2 秒。该协议没有词典字段，听写词典在此 provider 下不生效。",
+      doubaoNoKey: "无需 API Key",
       endpoint: "Workspace ID",
       resource: "Resource ID",
       apiKey: "API Key",
@@ -766,17 +772,18 @@
       <form data-asr-form style="display:grid !important;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto !important;gap:16px !important;align-items:end !important;width:100% !important">
         <label style="display:grid !important;grid-template-rows:auto 36px !important;gap:7px !important;min-width:0 !important;font-size:14px !important;line-height:1.2 !important;color:var(--color-text-secondary,currentColor)">${text.provider}
           <select name="provider" style="height:36px !important;min-width:0 !important;width:100% !important;box-sizing:border-box !important">
-            <option value="aliyun">${text.aliyun}</option><option value="volcengine">${text.volcengine}</option>
+            <option value="aliyun">${text.aliyun}</option><option value="volcengine">${text.volcengine}</option><option value="doubaoime">${text.doubao}</option>
           </select>
         </label>
         <label data-endpoint-label style="display:grid !important;grid-template-rows:auto 36px !important;gap:7px !important;min-width:0 !important;font-size:14px !important;line-height:1.2 !important;color:var(--color-text-secondary,currentColor)">${text.endpoint}
           <input name="endpointId" autocomplete="off" placeholder="${text.placeholderWorkspace}" pattern="[A-Za-z0-9-]{8,128}" title="${text.endpoint}" required style="height:36px !important;min-width:0 !important;width:100% !important;box-sizing:border-box !important" />
         </label>
-        <label style="display:grid !important;grid-template-rows:auto 36px !important;gap:7px !important;min-width:0 !important;font-size:14px !important;line-height:1.2 !important;color:var(--color-text-secondary,currentColor)">${text.apiKey}
+        <label data-api-key-label style="display:grid !important;grid-template-rows:auto 36px !important;gap:7px !important;min-width:0 !important;font-size:14px !important;line-height:1.2 !important;color:var(--color-text-secondary,currentColor)">${text.apiKey}
           <input name="apiKey" type="password" autocomplete="new-password" minlength="8" maxlength="1024" placeholder="${text.placeholderKey}" style="height:36px !important;min-width:0 !important;width:100% !important;box-sizing:border-box !important" />
         </label>
         <button type="submit" style="height:36px !important;align-self:end !important;white-space:nowrap !important">${text.save}</button>
       </form>
+      <p data-doubao-note style="display:none;font-size:13px !important;line-height:1.4 !important;color:var(--color-text-secondary,currentColor);margin:10px 0 0 !important">${text.doubaoNote}</p>
       <div style="border-top:1px solid var(--color-border-secondary,rgba(127,127,127,.2));margin:20px 0 16px !important"></div>
       <h3 data-retry-title style="font-size:16px !important;font-weight:600 !important;line-height:1.25 !important;margin:0 !important;color:var(--color-text-primary,currentColor)">${text.reconnectTitle}</h3>
       <p style="font-size:14px !important;line-height:1.4 !important;color:var(--color-text-secondary,currentColor);margin:6px 0 14px !important">${text.reconnectDescription}</p>
@@ -854,6 +861,8 @@
     const endpointInput = form.elements.endpointId;
     const apiKeyInput = form.elements.apiKey;
     const endpointLabel = section.querySelector("[data-endpoint-label]");
+    const apiKeyLabel = section.querySelector("[data-api-key-label]");
+    const doubaoNote = section.querySelector("[data-doubao-note]");
     const status = section.querySelector("[data-asr-status]");
     const retryForm = section.querySelector("[data-retry-form]");
     const retryInput = retryForm.elements.retryCount;
@@ -873,6 +882,17 @@
     let selectedProvider = providerInput.value || "aliyun";
     const updateProviderFields = () => {
       const volc = providerInput.value === "volcengine";
+      const doubao = providerInput.value === "doubaoime";
+      endpointLabel.style.setProperty("display", doubao ? "none" : "grid", "important");
+      apiKeyLabel.style.setProperty("display", doubao ? "none" : "grid", "important");
+      doubaoNote.style.display = doubao ? "block" : "none";
+      form.style.setProperty("grid-template-columns", doubao ? "minmax(0,1fr) auto" : "minmax(0,1fr) minmax(0,1fr) auto", "important");
+      endpointInput.required = !doubao;
+      apiKeyInput.required = false;
+      if (doubao) {
+        endpointInput.value = "";
+        apiKeyInput.value = "";
+      }
       endpointLabel.firstChild.textContent = `${volc ? text.resource : text.endpoint}`;
       endpointInput.placeholder = volc ? text.placeholderResource : text.placeholderWorkspace;
       endpointInput.pattern = volc ? "[A-Za-z0-9._-]{4,128}" : "[A-Za-z0-9-]{8,128}";
@@ -899,11 +919,11 @@
         const state = await response.json();
         if (!workspaceDirty) {
           providerInput.value = state.provider || "aliyun";
-          if (document.activeElement !== endpointInput) endpointInput.value = providerInput.value === "volcengine" ? (state.volcResourceId || "") : (state.workspaceId || "");
+          if (document.activeElement !== endpointInput) endpointInput.value = providerInput.value === "doubaoime" ? "" : providerInput.value === "volcengine" ? (state.volcResourceId || "") : (state.workspaceId || "");
           selectedProvider = providerInput.value;
           updateProviderFields();
         }
-        apiKeyInput.placeholder = state.hasApiKey ? text.saved : text.placeholderKey;
+        apiKeyInput.placeholder = providerInput.value === "doubaoime" ? text.doubaoNoKey : state.hasApiKey ? text.saved : text.placeholderKey;
         setStatus(state.ready ? text.configured : text.notConfigured);
       })
       .catch(() => setStatus(text.unavailable, true))
@@ -939,7 +959,7 @@
         const response = await fetch(helperConfig.url, {
           method: "POST",
           headers: { "Content-Type": "text/plain;charset=UTF-8" },
-          body: JSON.stringify({ provider: providerInput.value, workspaceId: providerInput.value === "aliyun" ? endpointInput.value.trim() : "", volcResourceId: providerInput.value === "volcengine" ? endpointInput.value.trim() : "", apiKey: apiKeyInput.value.trim(), dictionary }),
+          body: JSON.stringify({ provider: providerInput.value, workspaceId: providerInput.value === "aliyun" ? endpointInput.value.trim() : null, volcResourceId: providerInput.value === "volcengine" ? endpointInput.value.trim() : null, apiKey: apiKeyInput.value.trim(), dictionary }),
         });
         const result = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(result.error || text.saveError);

@@ -8,10 +8,10 @@
     <ServerGarbageCollection>false</ServerGarbageCollection>
     <RootNamespace>CodexDictation</RootNamespace>
     <AssemblyName>CodexDictation</AssemblyName>
-    <Version>1.2.10</Version>
-    <AssemblyVersion>1.2.10.0</AssemblyVersion>
-    <FileVersion>1.2.10.0</FileVersion>
-    <InformationalVersion>1.2.10</InformationalVersion>
+    <Version>1.3.0</Version>
+    <AssemblyVersion>1.3.0.0</AssemblyVersion>
+    <FileVersion>1.3.0.0</FileVersion>
+    <InformationalVersion>1.3.0</InformationalVersion>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <ApplicationIcon>CodexDictation.ico</ApplicationIcon>
     <DefaultItemExcludes>$(DefaultItemExcludes);artifacts\**;artifacts/**</DefaultItemExcludes>
@@ -25,6 +25,7 @@
     <InformationalVersion>1.0.1</InformationalVersion>
   </PropertyGroup>
   <ItemGroup>
+    <PackageReference Include="Concentus" Version="2.2.2" />
     <EmbeddedResource Include="injection.js" Condition="'$(ContextPanelOnly)' != 'true'" LogicalName="CodexDictation.injection.js" />
     <EmbeddedResource Include="context-panel.js" LogicalName="CodexDictation.context-panel.js" />
   </ItemGroup>

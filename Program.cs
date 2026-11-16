@@ -13,6 +13,8 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
+using Concentus;
+using Concentus.Enums;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 
@@ -145,13 +147,13 @@ internal static class Program
                 }
                 var config = LoadConfigOrNull();
                 var provider = config?.Provider ?? "aliyun";
-                var hasApiKey = CredentialStore.Read(CredentialTarget(provider)) is not null;
+                var hasApiKey = provider == "doubaoime" || CredentialStore.Read(CredentialTarget(provider)) is not null;
                 await context.Response.WriteAsJsonAsync(new
                 {
                     provider,
                     workspaceId = config?.WorkspaceId ?? "",
                     volcResourceId = config?.VolcResourceId ?? "volc.seedasr.sauc.duration",
-                    model = provider == "volcengine" ? "豆包大模型双向流式" : "qwen3-asr-flash-realtime",
+                    model = provider == "volcengine" ? "豆包大模型双向流式" : provider == "doubaoime" ? "豆包输入法（非官方）" : "qwen3-asr-flash-realtime",
                     language = config?.Language ?? "zh",
                     dictionary = config?.Dictionary ?? Array.Empty<string>(),
                     hasApiKey,
@@ -234,16 +236,16 @@ internal static class Program
                     if (asrRequest)
                     {
                         if (provider == "aliyun") ValidateWorkspaceId(workspaceId);
-                        else ValidateVolcResourceId(volcResourceId ?? current?.VolcResourceId ?? "volc.seedasr.sauc.duration");
+                        else if (provider == "volcengine") ValidateVolcResourceId(volcResourceId ?? current?.VolcResourceId ?? "volc.seedasr.sauc.duration");
                     }
                     var apiKey = request.ApiKey?.Trim() ?? "";
                     var credentialTarget = CredentialTarget(provider);
-                    if (apiKey.Length > 0)
+                    if (provider != "doubaoime" && apiKey.Length > 0)
                     {
                         if (apiKey.Length is < 8 or > 1024) throw new InvalidDataException("API key length is invalid.");
                         CredentialStore.Write(credentialTarget, apiKey);
                     }
-                    else if (asrRequest && CredentialStore.Read(credentialTarget) is null) throw new InvalidDataException("API key is required.");
+                    else if (provider != "doubaoime" && asrRequest && CredentialStore.Read(credentialTarget) is null) throw new InvalidDataException("API key is required.");
                     var dictionary = (request.Dictionary ?? current?.Dictionary ?? Array.Empty<string>())
                         .Select(item => item.Trim())
                         .Where(item => item.Length > 0)
@@ -323,8 +325,8 @@ internal static class Program
                     return;
                 }
                 var config = LoadConfigOrNull();
-                var apiKey = config is null ? null : CredentialStore.Read(CredentialTarget(config.Provider));
-                if (config is null || apiKey is null)
+                var apiKey = config is null || config.Provider == "doubaoime" ? null : CredentialStore.Read(CredentialTarget(config.Provider));
+                if (config is null || (config.Provider != "doubaoime" && apiKey is null))
                 {
                     context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
                     return;
@@ -1592,7 +1594,7 @@ internal static class Program
         {
             if (config.WorkspaceId.Length > 0) ValidateWorkspaceId(config.WorkspaceId);
         }
-        else ValidateVolcResourceId(config.VolcResourceId);
+        else if (config.Provider == "volcengine") ValidateVolcResourceId(config.VolcResourceId);
         if (config.Language.Length is < 2 or > 8) throw new InvalidDataException("Invalid ASR language.");
         return config;
     }
@@ -1626,8 +1628,12 @@ internal static class Program
         response.Headers["Access-Control-Max-Age"] = "600";
         response.Headers.CacheControl = "no-store";
     }
-    private static string NormalizeProvider(string? value) =>
-        string.Equals(value, "volcengine", StringComparison.OrdinalIgnoreCase) ? "volcengine" : "aliyun";
+    private static string NormalizeProvider(string? value) => value?.ToLowerInvariant() switch
+    {
+        "volcengine" => "volcengine",
+        "doubaoime" or "doubao-ime" => "doubaoime",
+        _ => "aliyun"
+    };
     private static string NormalizeTitleMode(string? value) => value?.ToLowerInvariant() switch
     {
         "custom" => "custom",
@@ -1745,6 +1751,8 @@ internal static class Program
             throw new Exception("Injection script substitution failed.");
         if (!ContextPanelOnly && !injection.Contains("ws://127.0.0.1:12345/dictation", StringComparison.Ordinal))
             throw new Exception("Dictation bridge is missing from the full build.");
+        if (!ContextPanelOnly && (!injection.Contains("value=\"doubaoime\"", StringComparison.Ordinal) || !injection.Contains("data-doubao-note", StringComparison.Ordinal)))
+            throw new Exception("Doubao IME settings are missing from the full build.");
         if (!ContextPanelOnly && (!injection.Contains("insertText(next", StringComparison.Ordinal) || !injection.Contains("clearPreview", StringComparison.Ordinal) || !injection.Contains("lastFocusedComposer", StringComparison.Ordinal) || !injection.Contains("aria-modal", StringComparison.Ordinal)))
             throw new Exception("Native dictation preview bridge is missing.");
         ContextPanel.SelfTest();
@@ -1919,8 +1927,58 @@ internal static class Program
         if (stubRequests.Count != 2 || !stubRequests[0].Contains("response_format", StringComparison.Ordinal) || !stubRequests[0].Contains("reasoning_effort", StringComparison.Ordinal) ||
             stubRequests[1].Contains("response_format", StringComparison.Ordinal) || stubRequests[1].Contains("reasoning_effort", StringComparison.Ordinal) || !stubRequests[1].Contains("gpt-4o-mini", StringComparison.Ordinal))
             throw new Exception("Title retry payload is invalid.");
+        var doubaoRequest = DoubaoImeProtocol.EncodeRequest("token", "ASR", "StartTask", null, null, "req-1", DoubaoImeProtocol.FrameState.Unspecified);
+        var doubaoRequestFields = DoubaoImeProtocol.DecodeFields(doubaoRequest);
+        if (Encoding.UTF8.GetString((byte[])doubaoRequestFields[3]) != "ASR" ||
+            Encoding.UTF8.GetString((byte[])doubaoRequestFields[5]) != "StartTask" ||
+            Encoding.UTF8.GetString((byte[])doubaoRequestFields[8]) != "req-1" ||
+            (ulong)doubaoRequestFields[9] != 0)
+            throw new Exception("Doubao IME request encoding is invalid.");
+        var doubaoResponse = PbString(4, "SessionStarted").Concat(PbVarint(5, 0)).Concat(PbString(7, "{\"results\":[]}")).ToArray();
+        var doubaoDecoded = DoubaoImeProtocol.DecodeResponse(doubaoResponse);
+        if (doubaoDecoded.MessageType != "SessionStarted" || doubaoDecoded.StatusCode != 0 || doubaoDecoded.ResultJson != "{\"results\":[]}")
+            throw new Exception("Doubao IME response decoding is invalid.");
+        var opusInput = new byte[640];
+        for (var index = 0; index < 320; index++)
+        {
+            var sample = (short)(Math.Sin(index * 2 * Math.PI * 440 / 16000) * 8000);
+            opusInput[index * 2] = (byte)sample;
+            opusInput[index * 2 + 1] = (byte)(sample >> 8);
+        }
+        var opusFrame = new DoubaoImeAudioEncoder().Encode(opusInput);
+        if (opusFrame.Length is < 1 or > 1275) throw new Exception("Doubao IME Opus encoder is invalid.");
+        if (NormalizeProvider("doubao-ime") != "doubaoime" || NormalizeProvider("doubaoime") != "doubaoime")
+            throw new Exception("Doubao IME provider normalization is invalid.");
         Console.WriteLine("Self-test passed.");
         return 0;
+
+        static byte[] PbString(int field, string value)
+        {
+            var bytes = Encoding.UTF8.GetBytes(value);
+            var result = new List<byte>();
+            WriteVarint(result, (ulong)((field << 3) | 2));
+            WriteVarint(result, (ulong)bytes.Length);
+            result.AddRange(bytes);
+            return result.ToArray();
+        }
+
+        static byte[] PbVarint(int field, ulong value)
+        {
+            var result = new List<byte>();
+            WriteVarint(result, (ulong)(field << 3));
+            WriteVarint(result, value);
+            return result.ToArray();
+        }
+
+        static void WriteVarint(List<byte> target, ulong value)
+        {
+            while (value >= 0x80)
+            {
+                target.Add((byte)(value | 0x80));
+                value >>= 7;
+            }
+            target.Add((byte)value);
+        }
     }
 
     internal sealed record Config(string WorkspaceId, string Language, string[] Dictionary, string Provider = "aliyun", string VolcResourceId = "volc.seedasr.sauc.duration",
@@ -1968,7 +2026,7 @@ internal static class Program
     }
 }
 
-internal sealed class DictationSession(WebSocket client, Program.Config config, string apiKey)
+internal sealed class DictationSession(WebSocket client, Program.Config config, string? apiKey)
 {
     private const int MaxClientMessageBytes = 6 * 1024 * 1024;
     private readonly SemaphoreSlim _clientSendLock = new(1, 1);
@@ -1984,6 +2042,12 @@ internal sealed class DictationSession(WebSocket client, Program.Config config, 
     private int _volcUtterance;
     private string? _volcUtteranceId;
     private string _volcLastText = "";
+    private int _doubaoUtterance;
+    private string? _doubaoUtteranceId;
+    private string _doubaoLastText = "";
+    private bool _doubaoFinishRequested;
+    private int _doubaoFrameIndex;
+    private int _doubaoClosed;
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
@@ -2001,8 +2065,9 @@ internal sealed class DictationSession(WebSocket client, Program.Config config, 
 
             Program.Log($"Dictation session.start received; rate={inputRate}, provider={config.Provider}.");
 
-            if (config.Provider == "volcengine") await RunVolcengineAsync(inputRate, linked, apiKey);
-            else await RunAliyunAsync(inputRate, linked, apiKey);
+            if (config.Provider == "doubaoime") await RunDoubaoImeAsync(inputRate, linked);
+            else if (config.Provider == "volcengine") await RunVolcengineAsync(inputRate, linked, apiKey ?? throw new InvalidOperationException("ASR API key is missing."));
+            else await RunAliyunAsync(inputRate, linked, apiKey ?? throw new InvalidOperationException("ASR API key is missing."));
         }
         catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
@@ -2098,6 +2163,195 @@ internal sealed class DictationSession(WebSocket client, Program.Config config, 
             else throw new InvalidDataException($"Unsupported client event: {type}");
         }
         linked.Cancel(); await IgnoreCancellation(upstreamEvents);
+    }
+
+    private async Task RunDoubaoImeAsync(int inputRate, CancellationTokenSource linked)
+    {
+        var credentials = await DoubaoImeCredentials.GetAsync(linked.Token);
+        using var upstream = new ClientWebSocket();
+        upstream.Options.SetRequestHeader("User-Agent", DoubaoImeCredentials.UserAgent);
+        upstream.Options.SetRequestHeader("proto-version", "v2");
+        upstream.Options.SetRequestHeader("x-custom-keepalive", "true");
+        var requestId = Guid.NewGuid().ToString();
+        var uri = new Uri("wss://frontier-audio-ime-ws.doubao.com/ocean/api/v1/ws?aid=401734&device_id=" + Uri.EscapeDataString(credentials.DeviceId));
+        using (var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(linked.Token))
+        {
+            connectTimeout.CancelAfter(TimeSpan.FromSeconds(10));
+            await upstream.ConnectAsync(uri, connectTimeout.Token);
+        }
+        Program.Log("Doubao IME upstream connected.");
+        await SendDoubaoRequestAsync(upstream, credentials.Token, "StartTask", null, null, requestId, DoubaoImeProtocol.FrameState.Unspecified, linked.Token);
+        await WaitForDoubaoMessageAsync(upstream, "TaskStarted", linked.Token);
+        var sessionConfig = JsonSerializer.Serialize(new
+        {
+            audio_info = new { channel = 1, format = "speech_opus", sample_rate = 16000 },
+            enable_punctuation = true,
+            enable_speech_rejection = false,
+            extra = new
+            {
+                app_name = "com.android.chrome",
+                cell_compress_rate = 8,
+                did = credentials.DeviceId,
+                enable_asr_threepass = true,
+                enable_asr_twopass = true,
+                input_mode = "tool"
+            }
+        });
+        await SendDoubaoRequestAsync(upstream, credentials.Token, "StartSession", sessionConfig, null, requestId, DoubaoImeProtocol.FrameState.Unspecified, linked.Token);
+        await WaitForDoubaoMessageAsync(upstream, "SessionStarted", linked.Token);
+        await SendClientAsync(StartedEvent(_sessionId, NextSequence()), linked.Token);
+        var resampler = new Pcm16Resampler(inputRate, 16000);
+        var frameBuffer = new DoubaoImeFrameBuffer();
+        var opus = new DoubaoImeAudioEncoder();
+        var startedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var audioChunks = 0;
+        var upstreamEvents = RelayDoubaoImeAsync(upstream, linked.Token);
+        while (true)
+        {
+            var text = await ReceiveClientMessageAsync(linked.Token);
+            if (text is null) break;
+            using var message = JsonDocument.Parse(text);
+            var type = message.RootElement.GetProperty("type").GetString();
+            if (type == "audio.append")
+            {
+                var pcm = Convert.FromBase64String(message.RootElement.GetProperty("audio").GetString() ?? "");
+                if (pcm.Length > 4 * 1024 * 1024 || (pcm.Length & 1) != 0) throw new InvalidDataException("Invalid PCM16 audio chunk.");
+                var converted = resampler.Process(pcm);
+                if (converted.Length == 0) continue;
+                audioChunks++;
+                foreach (var frame in frameBuffer.Append(converted))
+                    await SendDoubaoAudioAsync(upstream, opus, frame, false, startedAt, requestId, linked.Token);
+            }
+            else if (type is "session.close" or "session.cancel")
+            {
+                _doubaoFinishRequested = true;
+                var last = frameBuffer.Flush() ?? new byte[640];
+                await SendDoubaoAudioAsync(upstream, opus, last, true, startedAt, requestId, linked.Token);
+                await SendDoubaoRequestAsync(upstream, credentials.Token, "FinishSession", null, null, requestId, DoubaoImeProtocol.FrameState.Unspecified, linked.Token);
+                using var finishTimeout = CancellationTokenSource.CreateLinkedTokenSource(linked.Token);
+                finishTimeout.CancelAfter(TimeSpan.FromSeconds(4));
+                try { await upstreamEvents.WaitAsync(finishTimeout.Token); }
+                catch (OperationCanceledException) when (!linked.IsCancellationRequested)
+                {
+                    Program.Log("Doubao IME finish timed out; closing session.");
+                    await SendDoubaoClosedAsync(linked.Token);
+                }
+                return;
+            }
+            else throw new InvalidDataException($"Unsupported client event: {type}");
+        }
+        linked.Cancel();
+        await IgnoreCancellation(upstreamEvents);
+        Program.Log($"Doubao IME session ended; audioChunks={audioChunks}.");
+    }
+
+    private static Task SendDoubaoRequestAsync(ClientWebSocket upstream, string token, string method, string? payload, byte[]? audio, string requestId, DoubaoImeProtocol.FrameState state, CancellationToken cancellationToken) =>
+        upstream.SendAsync(DoubaoImeProtocol.EncodeRequest(token, "ASR", method, payload, audio, requestId, state), WebSocketMessageType.Binary, true, cancellationToken);
+
+    private async Task SendDoubaoAudioAsync(ClientWebSocket upstream, DoubaoImeAudioEncoder opus, byte[] frame, bool last, long startedAt, string requestId, CancellationToken cancellationToken)
+    {
+        var state = last ? DoubaoImeProtocol.FrameState.Last : _doubaoFrameIndex == 0 ? DoubaoImeProtocol.FrameState.First : DoubaoImeProtocol.FrameState.Middle;
+        var encoded = opus.Encode(frame);
+        var payload = JsonSerializer.Serialize(new { extra = new { }, timestamp_ms = startedAt + _doubaoFrameIndex * 20L });
+        _doubaoFrameIndex++;
+        await upstream.SendAsync(DoubaoImeProtocol.EncodeRequest(null, "ASR", "TaskRequest", payload, encoded, requestId, state), WebSocketMessageType.Binary, true, cancellationToken);
+    }
+
+    private async Task WaitForDoubaoMessageAsync(ClientWebSocket upstream, string expected, CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        while (true)
+        {
+            var bytes = await ReceiveDoubaoBinaryAsync(upstream, 4 * 1024 * 1024, timeout.Token);
+            if (bytes is null) throw new WebSocketException($"Doubao IME closed before {expected}.");
+            var response = DoubaoImeProtocol.DecodeResponse(bytes);
+            if (response.MessageType is "TaskFailed" or "SessionFailed")
+                throw new InvalidOperationException(string.IsNullOrWhiteSpace(response.StatusMessage) ? $"Doubao IME {expected} failed." : response.StatusMessage);
+            if (response.MessageType == expected) return;
+        }
+    }
+
+    private async Task RelayDoubaoImeAsync(ClientWebSocket upstream, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            var bytes = await ReceiveDoubaoBinaryAsync(upstream, 8 * 1024 * 1024, cancellationToken);
+            if (bytes is null)
+            {
+                if (_doubaoFinishRequested) { await SendDoubaoClosedAsync(cancellationToken); return; }
+                throw new WebSocketException("Doubao IME closed unexpectedly.");
+            }
+            var response = DoubaoImeProtocol.DecodeResponse(bytes);
+            if (response.MessageType is "TaskFailed" or "SessionFailed")
+                throw new InvalidOperationException(string.IsNullOrWhiteSpace(response.StatusMessage) ? "Doubao IME ASR failed." : response.StatusMessage);
+            if (response.MessageType == "SessionFinished")
+            {
+                await SendDoubaoClosedAsync(cancellationToken);
+                return;
+            }
+            if (response.ResultJson.Length > 0) await HandleDoubaoResultAsync(response.ResultJson, cancellationToken);
+        }
+    }
+
+    private async Task HandleDoubaoResultAsync(string json, CancellationToken cancellationToken)
+    {
+        using var document = JsonDocument.Parse(json);
+        if (!document.RootElement.TryGetProperty("results", out var results) || results.ValueKind != JsonValueKind.Array) return;
+        var text = "";
+        var isInterim = true;
+        var vadFinished = false;
+        var nonstream = false;
+        foreach (var item in results.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object) continue;
+            if (item.TryGetProperty("text", out var textValue) && textValue.ValueKind == JsonValueKind.String && !string.IsNullOrEmpty(textValue.GetString())) text = textValue.GetString()!;
+            if (item.TryGetProperty("is_interim", out var interimValue) && interimValue.ValueKind is JsonValueKind.True or JsonValueKind.False) isInterim = interimValue.GetBoolean();
+            if (item.TryGetProperty("is_vad_finished", out var vadValue) && vadValue.ValueKind == JsonValueKind.True) vadFinished = vadValue.GetBoolean();
+            if (item.TryGetProperty("extra", out var extraValue) && extraValue.ValueKind == JsonValueKind.Object && extraValue.TryGetProperty("nonstream_result", out var nonstreamValue) && nonstreamValue.ValueKind == JsonValueKind.True) nonstream = nonstreamValue.GetBoolean();
+        }
+        if (text.Length == 0) return;
+        if (nonstream || (!isInterim && vadFinished))
+        {
+            var firstUtterance = _doubaoUtteranceId is null;
+            _doubaoUtteranceId ??= $"doubao-utterance-{++_doubaoUtterance}";
+            if (firstUtterance)
+                await SendClientAsync(JsonSerializer.Serialize(new { type = "speech.started", sequence_no = NextSequence(), utterance_id = _doubaoUtteranceId }), cancellationToken);
+            await SendClientAsync(JsonSerializer.Serialize(new { type = "transcript.final", sequence_no = NextSequence(), utterance_id = _doubaoUtteranceId, revision = ++_transcriptRevision, text }), cancellationToken);
+            await SendClientAsync(JsonSerializer.Serialize(new { type = "speech.stopped", sequence_no = NextSequence(), utterance_id = _doubaoUtteranceId }), cancellationToken);
+            _doubaoUtteranceId = null;
+            _doubaoLastText = "";
+            _transcriptRevision = 0;
+            return;
+        }
+        if (string.Equals(text, _doubaoLastText, StringComparison.Ordinal)) return;
+        var first = _doubaoUtteranceId is null;
+        _doubaoUtteranceId ??= $"doubao-utterance-{++_doubaoUtterance}";
+        if (first || _transcriptRevision == 0)
+            await SendClientAsync(JsonSerializer.Serialize(new { type = "speech.started", sequence_no = NextSequence(), utterance_id = _doubaoUtteranceId }), cancellationToken);
+        _doubaoLastText = text;
+        await SendClientAsync(JsonSerializer.Serialize(new { type = "transcript.segment", sequence_no = NextSequence(), utterance_id = _doubaoUtteranceId, revision = ++_transcriptRevision, text }), cancellationToken);
+    }
+
+    private async Task SendDoubaoClosedAsync(CancellationToken cancellationToken)
+    {
+        if (Interlocked.Exchange(ref _doubaoClosed, 1) != 0) return;
+        await SendClientAsync(ClosedEvent(_sessionId, NextSequence()), cancellationToken);
+    }
+
+    private static async Task<byte[]?> ReceiveDoubaoBinaryAsync(WebSocket socket, int maxBytes, CancellationToken cancellationToken)
+    {
+        using var data = new MemoryStream();
+        var buffer = new byte[64 * 1024];
+        while (true)
+        {
+            var result = await socket.ReceiveAsync(buffer, cancellationToken);
+            if (result.MessageType == WebSocketMessageType.Close) return null;
+            if (result.MessageType != WebSocketMessageType.Binary) throw new InvalidDataException("Doubao IME returned a non-binary frame.");
+            data.Write(buffer, 0, result.Count);
+            if (data.Length > maxBytes) throw new InvalidDataException("Doubao IME frame is too large.");
+            if (result.EndOfMessage) return data.ToArray();
+        }
     }
 
     private async Task SendVolcFullRequestAsync(ClientWebSocket socket, CancellationToken cancellationToken)
@@ -2462,6 +2716,353 @@ internal sealed class Pcm16Resampler(int inputRate, int outputRate)
             bytes[i * 2 + 1] = (byte)(output[i] >> 8);
         }
         return bytes;
+    }
+}
+
+internal static class DoubaoImeProtocol
+{
+    internal enum FrameState
+    {
+        Unspecified = 0,
+        First = 1,
+        Middle = 3,
+        Last = 9
+    }
+
+    internal sealed record Response(string RequestId, string TaskId, string ServiceName, string MessageType, int StatusCode, string StatusMessage, string ResultJson);
+
+    internal static byte[] EncodeRequest(string? token, string serviceName, string methodName, string? payload, byte[]? audio, string requestId, FrameState state)
+    {
+        using var stream = new MemoryStream();
+        if (!string.IsNullOrEmpty(token)) WriteString(stream, 2, token);
+        WriteString(stream, 3, serviceName);
+        WriteString(stream, 5, methodName);
+        if (!string.IsNullOrEmpty(payload)) WriteString(stream, 6, payload);
+        if (audio is { Length: > 0 }) WriteBytes(stream, 7, audio);
+        WriteString(stream, 8, requestId);
+        WriteVarintField(stream, 9, (ulong)state);
+        return stream.ToArray();
+    }
+
+    internal static Response DecodeResponse(byte[] data)
+    {
+        var fields = DecodeFields(data);
+        return new Response(
+            FieldString(fields, 1),
+            FieldString(fields, 2),
+            FieldString(fields, 3),
+            FieldString(fields, 4),
+            FieldInt(fields, 5),
+            FieldString(fields, 6),
+            FieldString(fields, 7));
+    }
+
+    internal static Dictionary<int, object> DecodeFields(byte[] data)
+    {
+        var fields = new Dictionary<int, object>();
+        var offset = 0;
+        while (offset < data.Length)
+        {
+            var tag = ReadVarint(data, ref offset);
+            var field = checked((int)(tag >> 3));
+            var wire = (int)(tag & 7);
+            switch (wire)
+            {
+                case 0:
+                    fields[field] = ReadVarint(data, ref offset);
+                    break;
+                case 1:
+                    offset = checked(offset + 8);
+                    break;
+                case 2:
+                    var length = checked((int)ReadVarint(data, ref offset));
+                    if (length < 0 || offset + length > data.Length) throw new InvalidDataException("Invalid Doubao IME protobuf payload.");
+                    fields[field] = data.AsSpan(offset, length).ToArray();
+                    offset += length;
+                    break;
+                case 5:
+                    offset = checked(offset + 4);
+                    break;
+                default:
+                    throw new InvalidDataException("Unsupported Doubao IME protobuf wire type.");
+            }
+        }
+        return fields;
+    }
+
+    private static string FieldString(Dictionary<int, object> fields, int field) =>
+        fields.TryGetValue(field, out var value) && value is byte[] bytes ? Encoding.UTF8.GetString(bytes) : "";
+
+    private static int FieldInt(Dictionary<int, object> fields, int field) =>
+        fields.TryGetValue(field, out var value) && value is ulong number ? checked((int)number) : 0;
+
+    private static void WriteString(Stream stream, int field, string value) => WriteBytes(stream, field, Encoding.UTF8.GetBytes(value));
+
+    private static void WriteBytes(Stream stream, int field, byte[] value)
+    {
+        WriteVarint(stream, (ulong)((field << 3) | 2));
+        WriteVarint(stream, (ulong)value.Length);
+        stream.Write(value);
+    }
+
+    private static void WriteVarintField(Stream stream, int field, ulong value)
+    {
+        WriteVarint(stream, (ulong)(field << 3));
+        WriteVarint(stream, value);
+    }
+
+    private static void WriteVarint(Stream stream, ulong value)
+    {
+        while (value >= 0x80)
+        {
+            stream.WriteByte((byte)(value | 0x80));
+            value >>= 7;
+        }
+        stream.WriteByte((byte)value);
+    }
+
+    private static ulong ReadVarint(byte[] data, ref int offset)
+    {
+        ulong result = 0;
+        var shift = 0;
+        while (true)
+        {
+            if (offset >= data.Length || shift >= 64) throw new InvalidDataException("Invalid Doubao IME protobuf varint.");
+            var value = data[offset++];
+            result |= (ulong)(value & 0x7F) << shift;
+            if ((value & 0x80) == 0) return result;
+            shift += 7;
+        }
+    }
+}
+
+internal sealed class DoubaoImeCredentials
+{
+    internal const string UserAgent = "com.bytedance.android.doubaoime/100102018 (Linux; U; Android 16; en_US; Pixel 7 Pro; Build/BP2A.250605.031.A2; Cronet/TTNetVersion:94cf429a 2025-11-17 QuicVersion:1f89f732 2025-05-08)";
+    private const int Aid = 401734;
+    private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private static string CachePath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "CodexDictation", "doubao-ime.json");
+
+    public string DeviceId { get; set; } = "";
+    public string InstallId { get; set; } = "";
+    public string Cdid { get; set; } = "";
+    public string OpenUdid { get; set; } = "";
+    public string ClientUdid { get; set; } = "";
+    public string Token { get; set; } = "";
+
+    internal static async Task<DoubaoImeCredentials> GetAsync(CancellationToken cancellationToken)
+    {
+        var cached = Load();
+        if (cached is not null && cached.DeviceId.Length > 0 && cached.Token.Length > 0 && !IsJwtExpired(cached.Token)) return cached;
+        if (cached is not null && cached.DeviceId.Length > 0)
+        {
+            cached.Token = await FetchTokenAsync(cached.DeviceId, cached.Cdid, cancellationToken);
+            Save(cached);
+            return cached;
+        }
+        var fresh = await RegisterAsync(cancellationToken);
+        fresh.Token = await FetchTokenAsync(fresh.DeviceId, fresh.Cdid, cancellationToken);
+        Save(fresh);
+        return fresh;
+    }
+
+    private static DoubaoImeCredentials? Load()
+    {
+        try
+        {
+            return File.Exists(CachePath) ? JsonSerializer.Deserialize<DoubaoImeCredentials>(File.ReadAllText(CachePath)) : null;
+        }
+        catch { return null; }
+    }
+
+    private static void Save(DoubaoImeCredentials credentials)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(CachePath)!);
+        File.WriteAllText(CachePath, JsonSerializer.Serialize(credentials, new JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    private static async Task<DoubaoImeCredentials> RegisterAsync(CancellationToken cancellationToken)
+    {
+        var cdid = Guid.NewGuid().ToString();
+        var openudid = Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+        var clientudid = Guid.NewGuid().ToString();
+        var query = new Dictionary<string, string>
+        {
+            ["device_platform"] = "android",
+            ["os"] = "android",
+            ["ssmix"] = "a",
+            ["_rticket"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture),
+            ["cdid"] = cdid,
+            ["channel"] = "official",
+            ["aid"] = Aid.ToString(CultureInfo.InvariantCulture),
+            ["app_name"] = "oime",
+            ["version_code"] = "100102018",
+            ["version_name"] = "1.1.2",
+            ["manifest_version_code"] = "100102018",
+            ["update_version_code"] = "100102018",
+            ["resolution"] = "1080*2400",
+            ["dpi"] = "420",
+            ["device_type"] = "Pixel 7 Pro",
+            ["device_brand"] = "google",
+            ["language"] = "zh",
+            ["os_api"] = "34",
+            ["os_version"] = "16",
+            ["ac"] = "wifi"
+        };
+        var header = new Dictionary<string, object>
+        {
+            ["device_id"] = 0,
+            ["install_id"] = 0,
+            ["aid"] = Aid,
+            ["app_name"] = "oime",
+            ["version_code"] = 100102018,
+            ["version_name"] = "1.1.2",
+            ["manifest_version_code"] = 100102018,
+            ["update_version_code"] = 100102018,
+            ["channel"] = "official",
+            ["package"] = "com.bytedance.android.doubaoime",
+            ["device_platform"] = "android",
+            ["os"] = "android",
+            ["os_api"] = "34",
+            ["os_version"] = "16",
+            ["device_type"] = "Pixel 7 Pro",
+            ["device_brand"] = "google",
+            ["device_model"] = "Pixel 7 Pro",
+            ["resolution"] = "1080*2400",
+            ["dpi"] = "420",
+            ["language"] = "zh",
+            ["timezone"] = 8,
+            ["access"] = "wifi",
+            ["rom"] = "UP1A.231005.007",
+            ["rom_version"] = "UP1A.231005.007",
+            ["openudid"] = openudid,
+            ["clientudid"] = clientudid,
+            ["cdid"] = cdid,
+            ["region"] = "CN",
+            ["tz_name"] = "Asia/Shanghai",
+            ["tz_offset"] = 28800,
+            ["sim_region"] = "cn",
+            ["carrier_region"] = "cn",
+            ["cpu_abi"] = "arm64-v8a",
+            ["build_serial"] = "unknown",
+            ["not_request_sender"] = 0,
+            ["sig_hash"] = "",
+            ["google_aid"] = "",
+            ["mc"] = "",
+            ["serial_number"] = ""
+        };
+        var body = new Dictionary<string, object>
+        {
+            ["magic_tag"] = "ss_app_log",
+            ["header"] = header,
+            ["_gen_time"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
+        };
+        using var request = new HttpRequestMessage(HttpMethod.Post, "https://log.snssdk.com/service/2/device_register/?" + QueryString(query));
+        request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+        request.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+        using var response = await Http.SendAsync(request, cancellationToken);
+        response.EnsureSuccessStatusCode();
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+        var deviceId = document.RootElement.TryGetProperty("device_id", out var deviceValue) ? deviceValue.ToString() : "";
+        var installId = document.RootElement.TryGetProperty("install_id", out var installValue) ? installValue.ToString() : "";
+        if (deviceId.Length == 0 || deviceId == "0") throw new InvalidDataException("Doubao IME device registration failed.");
+        return new DoubaoImeCredentials { DeviceId = deviceId, InstallId = installId, Cdid = cdid, OpenUdid = openudid, ClientUdid = clientudid };
+    }
+
+    private static async Task<string> FetchTokenAsync(string deviceId, string cdid, CancellationToken cancellationToken)
+    {
+        var query = new Dictionary<string, string>
+        {
+            ["device_platform"] = "android",
+            ["os"] = "android",
+            ["ssmix"] = "a",
+            ["_rticket"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture),
+            ["cdid"] = cdid,
+            ["channel"] = "official",
+            ["aid"] = Aid.ToString(CultureInfo.InvariantCulture),
+            ["app_name"] = "oime",
+            ["version_code"] = "100102018",
+            ["version_name"] = "1.1.2",
+            ["device_id"] = deviceId
+        };
+        using var request = new HttpRequestMessage(HttpMethod.Post, "https://is.snssdk.com/service/settings/v3/?" + QueryString(query));
+        request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+        request.Headers.TryAddWithoutValidation("x-ss-stub", Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes("body=null"))));
+        request.Content = new StringContent("body=null", Encoding.UTF8, "application/x-www-form-urlencoded");
+        using var response = await Http.SendAsync(request, cancellationToken);
+        response.EnsureSuccessStatusCode();
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+        var token = document.RootElement.GetProperty("data").GetProperty("settings").GetProperty("asr_config").GetProperty("app_key").GetString() ?? "";
+        if (token.Length == 0) throw new InvalidDataException("Doubao IME returned an empty ASR token.");
+        return token;
+    }
+
+    private static bool IsJwtExpired(string token)
+    {
+        var parts = token.Split('.');
+        if (parts.Length != 3) return false;
+        try
+        {
+            var payload = parts[1].Replace('-', '+').Replace('_', '/');
+            payload = payload.PadRight(payload.Length + (4 - payload.Length % 4) % 4, '=');
+            using var document = JsonDocument.Parse(Convert.FromBase64String(payload));
+            return document.RootElement.TryGetProperty("exp", out var exp) && exp.ValueKind == JsonValueKind.Number &&
+                exp.GetInt64() <= DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 60;
+        }
+        catch { return false; }
+    }
+
+    private static string QueryString(Dictionary<string, string> values) =>
+        string.Join("&", values.Select(item => $"{Uri.EscapeDataString(item.Key)}={Uri.EscapeDataString(item.Value)}"));
+}
+
+internal sealed class DoubaoImeAudioEncoder
+{
+    private readonly IOpusEncoder _encoder = OpusCodecFactory.CreateEncoder(16000, 1, OpusApplication.OPUS_APPLICATION_AUDIO);
+    private readonly short[] _pcm = new short[320];
+    private readonly byte[] _output = new byte[1275];
+
+    public byte[] Encode(ReadOnlySpan<byte> frame)
+    {
+        if (frame.Length != 640) throw new ArgumentException("Doubao IME Opus frames must contain 640 bytes of PCM16.");
+        for (var index = 0; index < _pcm.Length; index++)
+            _pcm[index] = (short)(frame[index * 2] | frame[index * 2 + 1] << 8);
+        var length = _encoder.Encode(_pcm, _pcm.Length, _output, _output.Length);
+        if (length <= 0) throw new InvalidOperationException("Doubao IME Opus encoding returned no data.");
+        return _output[..length].ToArray();
+    }
+}
+
+internal sealed class DoubaoImeFrameBuffer
+{
+    private const int FrameBytes = 640;
+    private readonly byte[] _buffer = new byte[FrameBytes];
+    private int _count;
+
+    public List<byte[]> Append(ReadOnlySpan<byte> pcm)
+    {
+        var frames = new List<byte[]>();
+        var offset = 0;
+        while (offset < pcm.Length)
+        {
+            var take = Math.Min(FrameBytes - _count, pcm.Length - offset);
+            pcm.Slice(offset, take).CopyTo(_buffer.AsSpan(_count));
+            _count += take;
+            offset += take;
+            if (_count != FrameBytes) continue;
+            frames.Add(_buffer.ToArray());
+            _count = 0;
+        }
+        return frames;
+    }
+
+    public byte[]? Flush()
+    {
+        if (_count == 0) return null;
+        Array.Clear(_buffer, _count, FrameBytes - _count);
+        var frame = _buffer.ToArray();
+        _count = 0;
+        return frame;
     }
 }
 

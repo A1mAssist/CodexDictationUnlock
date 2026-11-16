@@ -8,7 +8,9 @@
 
 ### 当前版本
 
-首个公开版本：`v1.0.0`；当前版本：`v1.2.10`
+首个公开版本：`v1.0.0`；当前版本：`v1.3.0`
+
+`v1.3.0` 新增“豆包输入法 · 非官方 ASR”provider：移植 `yangmoling/doubaoime-asr` 的匿名设备注册、Protobuf WebSocket 和 Opus 20 ms 帧协议，并参考 `gfreezy/DoubaoASR` 的每会话关闭连接与 VAD 分段处理。无需填写 API Key，首次使用会在 `%APPDATA%\CodexDictation\doubao-ime.json` 缓存设备与 token；协议非官方，可能随时失效，首字通常约 1 秒，且该协议没有词典/hotword 字段。
 
 `v1.2.10` 修复 Codex `26.1103.4239.0` composer 的 streaming 能力门：新客户端会用功能旗标重算 `streamingEnabled`，导致听写退回官方缓冲转写、helper 收不到 WebSocket；现在同时钉住 prop 和 composer rollout 分支。
 
@@ -22,8 +24,11 @@
 | --- | --- | --- |
 | 阿里云 DashScope | `qwen3-asr-flash-realtime` | Workspace ID、API Key |
 | 火山引擎 | 豆包大模型双向流式 | Resource ID、API Key |
+| 豆包输入法（非官方） | 豆包输入法 Android ASR 协议 | 无需填写，首次自动注册设备 |
 
 火山引擎使用官方双向流式接口 `wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async`。默认 Resource ID 是 `volc.seedasr.sauc.duration`，也可以在 Voice 设置中填写账号实际分配的 Resource ID。
+
+豆包输入法 provider 使用逆向得到的私有接口，不是火山引擎官方 ASR，也没有公开 SDK 承诺；它没有词典/hotword 参数，长句会按服务端 VAD 分段。若连接报配额或鉴权错误，删除 `%APPDATA%\CodexDictation\doubao-ime.json` 后会重新注册设备。
 
 ### 功能
 
@@ -36,7 +41,7 @@
 - 设置卡片跟随 Codex 当前语言显示中文或英文。
 - 在 Voice 设置中显示当前生效的 `model_provider`，允许自定义 Provider 修改模型响应流重连次数；内置 `openai`、`ollama`、`lmstudio` 保持 Codex 默认值 5。
 - 可在 Voice 设置中用自定义接口或当前对话模型接管新会话标题生成，绕开中转 API 对 `gpt-5.6-luna` 的屏蔽。
-- 在 Codex 右栏原生摘要面板旁显示完整上下文窗口：大字百分比来自 provider 的 `token_count`，进度条按整个窗口划分已用内容、压缩后保留历史和剩余空间。只读 `~/.codex/sessions`，不引入 SQLite 或 NuGet 依赖。
+- 在 Codex 右栏原生摘要面板旁显示完整上下文窗口：大字百分比来自 provider 的 `token_count`，进度条按整个窗口划分已用内容、压缩后保留历史和剩余空间。只读 `~/.codex/sessions`，面板本身不引入 SQLite；项目新增的 NuGet 依赖只有豆包输入法 provider 使用的 Concentus（Opus 编码）。
 
 ### 使用发布版
 
@@ -47,6 +52,7 @@
 5. 选择服务商：
    - 阿里云：填写 Workspace ID 和 DashScope API Key。
    - 火山引擎：填写 Resource ID 和火山引擎 App Key。
+   - 豆包输入法（非官方）：不用填写，首次听写自动注册匿名设备。
 6. 保存配置，并在 Voice 设置中设置 Dictation hotkey。
 7. 使用 Codex 原生听写入口开始录音。
 8. 如需调整模型响应流重连次数，在同一 Voice 页面修改“模型响应流重连”；对新对话生效；现有对话需重启 Codex。
@@ -63,6 +69,7 @@ Helper 没有独立的前台 UI。运行日志位于 `%APPDATA%\CodexDictation\h
 
 - 阿里云 API Key：Windows Credential Manager 目标 `CodexDictation.Aliyun.ApiKey`
 - 火山引擎 API Key：Windows Credential Manager 目标 `CodexDictation.Volcengine.ApiKey`
+- 豆包输入法设备与 token：`%APPDATA%\CodexDictation\doubao-ime.json`（删除后重新注册）
 - 标题生成 API Key（可选）：Windows Credential Manager 目标 `CodexDictation.Title.ApiKey`
 
 API Key 只在本机 Helper 与对应 ASR 服务建立连接时使用，不会通过 Codex 页面发送。
@@ -141,7 +148,9 @@ Unlocks native Dictation for API-key sessions in Codex Desktop for Windows and f
 
 ### Current release
 
-First public release: `v1.0.0`; current release: `v1.2.10`
+First public release: `v1.0.0`; current release: `v1.3.0`
+
+`v1.3.0` adds the unofficial Doubao IME ASR provider: it ports the anonymous device registration, Protobuf WebSocket and 20 ms Opus framing from `yangmoling/doubaoime-asr`, and follows `gfreezy/DoubaoASR` for per-session connection teardown and VAD segment handling. No API key is needed; the device id and token are cached at `%APPDATA%\CodexDictation\doubao-ime.json` on first use. The protocol is unofficial and may break, the first text usually arrives in about one second, and it exposes no dictionary/hotword field.
 
 `v1.2.10` fixes the composer streaming gate in Codex `26.1103.4239.0`: the new client recomputes `streamingEnabled` from a feature flag, so dictation fell back to the official buffered transcription path and the helper never received a WebSocket. Both the prop and the composer rollout branch are now pinned on.
 
@@ -155,8 +164,11 @@ Injection and dictation transport were validated against ChatGPT Desktop (Codex)
 | --- | --- | --- |
 | Aliyun DashScope | `qwen3-asr-flash-realtime` | Workspace ID and API key |
 | Volcengine | Doubao BigModel bidirectional streaming | Resource ID and API key |
+| Doubao IME (unofficial) | Doubao IME Android ASR protocol | Nothing; anonymous device registration |
 
 Volcengine uses the official bidirectional streaming endpoint `wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async`. The default Resource ID is `volc.seedasr.sauc.duration`; replace it with the Resource ID provisioned for your account when necessary.
+
+The Doubao IME provider uses a reverse-engineered private protocol, not the official Volcengine ASR API, and has no public SDK guarantee. It exposes no dictionary/hotword parameter, and long utterances are split by server-side VAD. If it reports quota or auth errors, delete `%APPDATA%\CodexDictation\doubao-ime.json` to register a new device.
 
 ### Features
 
@@ -169,7 +181,7 @@ Volcengine uses the official bidirectional streaming endpoint `wss://openspeech.
 - Follows Codex's current language for the injected settings card.
 - Shows the active `model_provider` in Voice settings and lets custom providers change model-response stream retries; built-in `openai`, `ollama`, and `lmstudio` keep Codex's default of 5.
 - Can route new-conversation title generation to a custom endpoint or the current conversation model, bypassing relays that block `gpt-5.6-luna`.
-- Shows the full context window next to Codex's native summary panel: the headline percentage comes from the provider's `token_count`, and the meter splits the whole window into used content, compacted history, and free space. It reads only `~/.codex/sessions` and adds no SQLite or NuGet dependency.
+- Shows the full context window next to Codex's native summary panel: the headline percentage comes from the provider's `token_count`, and the meter splits the whole window into used content, compacted history, and free space. It reads only `~/.codex/sessions`; the panel itself adds no SQLite dependency. The only new NuGet dependency is Concentus, used by the Doubao IME provider for Opus encoding.
 
 ### Use the release build
 
@@ -180,6 +192,7 @@ Volcengine uses the official bidirectional streaming endpoint `wss://openspeech.
 5. Choose a provider:
    - Aliyun: enter the Workspace ID and DashScope API key.
    - Volcengine: enter the Resource ID and Volcengine App Key.
+   - Doubao IME (unofficial): leave the fields empty; the first dictation registers an anonymous device.
 6. Save the settings and configure a Dictation hotkey in Voice settings.
 7. Use Codex's native dictation entry point.
 8. To adjust model-response stream retries, use the new Voice setting; changes apply to new conversations; restart Codex for existing ones.
@@ -196,6 +209,7 @@ Configuration file: `%APPDATA%\CodexDictation\config.json`
 
 - Aliyun API key: Windows Credential Manager target `CodexDictation.Aliyun.ApiKey`
 - Volcengine API key: Windows Credential Manager target `CodexDictation.Volcengine.ApiKey`
+- Doubao IME device and token: `%APPDATA%\CodexDictation\doubao-ime.json` (delete to re-register)
 - Title generation API key (optional): Windows Credential Manager target `CodexDictation.Title.ApiKey`
 
 API keys are used locally by the Helper to connect to the selected ASR service and are not sent through the Codex page.
