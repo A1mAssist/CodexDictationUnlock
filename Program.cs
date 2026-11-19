@@ -354,14 +354,15 @@ internal static class Program
     private static bool HasProtocol(HttpContext context, string expected) =>
         context.Request.Headers.SecWebSocketProtocol.ToString().Split(',').Any(item => item.Trim() == expected);
 
-    private static async Task InjectLoopAsync(int debugPort, int helperPort, string token, CancellationToken cancellationToken)
+    private static async Task InjectLoopAsync(int initialDebugPort, int helperPort, string token, CancellationToken cancellationToken)
     {
         using var http = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(2) };
         var script = LoadInjectionScript(helperPort, token);
-        var sawCodexTarget = false;
+        var debugPort = initialDebugPort;
         var injectedTargets = new HashSet<string>(StringComparer.Ordinal);
         var bundlePatchedTargets = new HashSet<string>(StringComparer.Ordinal);
         var misses = 0;
+        var recoveryOffered = false;
         while (!cancellationToken.IsCancellationRequested)
         {
             try
@@ -407,32 +408,81 @@ internal static class Program
                         injectedTargets.Add(targetWs);
                         Log($"CDP injection attached to {codexTarget?["url"]?.GetValue<string>() ?? "Codex page"}.");
                     }
-                    sawCodexTarget = true;
                     misses = 0;
+                    recoveryOffered = false;
                 }
                 else misses++;
             }
             catch (Exception error) when (error is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {
                 misses++;
-                if (injectedTargets.Count == 0)
+                // 端口死掉后每 3 秒重试一次；只在第一次和每分钟记一行，避免日志刷屏。
+                if (misses == 1 || misses % 20 == 0)
+                    Log($"CDP injection unavailable on port {debugPort}: {error.Message}");
+            }
+            // 客户端自我更新会换掉带调试参数的进程，旧端口从此不再监听。
+            // 连续失败 60 秒后问一次是否重启；重启后换新端口继续注入。
+            if (misses >= 20 && !recoveryOffered)
+            {
+                recoveryOffered = true;
+                if (await TryRecoverCdpAsync(debugPort, cancellationToken) is int recoveredPort)
                 {
-                    Log($"CDP injection skipped; Codex will continue unmodified: {error.Message}");
+                    debugPort = recoveredPort;
+                    misses = 0;
+                    continue;
                 }
-                Log($"CDP retry: {error.Message}");
-            }
-            if (sawCodexTarget && misses >= 5)
-            {
-                misses = 0;
-                Log("CDP target temporarily unavailable; keeping helper alive.");
-            }
-            if (!sawCodexTarget && misses >= 15)
-            {
-                misses = 0;
-                Log("Codex CDP target is not ready; continuing to retry.");
             }
             await Task.Delay(TimeSpan.FromSeconds(3), cancellationToken);
         }
+    }
+
+    private static async Task<int?> TryRecoverCdpAsync(int debugPort, CancellationToken cancellationToken)
+    {
+        if (!CodexIsRunning() || await CdpRespondsAsync(debugPort, cancellationToken)) return null;
+        if (!ConfirmRelaunchForInjection())
+        {
+            Log("CDP endpoint is gone and the user declined the restart; injection stays disabled.");
+            return null;
+        }
+        try
+        {
+            var existing = GetCodexProcesses();
+            var ids = existing.Select(process => process.Id).ToHashSet();
+            Log($"CDP port {debugPort} is gone; restarting Codex to restore injection.");
+            await CloseExistingCodexAsync(existing);
+            var port = FreeLoopbackPort();
+            await ActivateCodexAsync(port, ids);
+            Log($"Codex restarted with CDP port {port}.");
+            return port;
+        }
+        catch (Exception error)
+        {
+            Log($"Could not restore Codex CDP: {error.Message}");
+            return null;
+        }
+    }
+
+    private static async Task<bool> CdpRespondsAsync(int debugPort, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var http = new HttpClient(new HttpClientHandler { UseProxy = false }) { Timeout = TimeSpan.FromSeconds(2) };
+            using var response = await http.GetAsync($"http://127.0.0.1:{debugPort}/json/list", cancellationToken);
+            return response.IsSuccessStatusCode;
+        }
+        catch (Exception error) when (error is HttpRequestException or TaskCanceledException) { return false; }
+    }
+
+    private static bool ConfirmRelaunchForInjection()
+    {
+        const uint MbYesNo = 0x00000004;
+        const uint MbIconQuestion = 0x00000020;
+        const uint MbDefaultButton2 = 0x00000100;
+        var isChinese = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.Equals("zh", StringComparison.OrdinalIgnoreCase);
+        var message = isChinese
+            ? "ChatGPT 已更新或自行重启，调试端口已断开，听写和界面注入都已失效。\n\n是否现在重启 ChatGPT 恢复注入？未发送的输入会丢失。\n\n选择“否”将保持现状，本次运行不再询问。"
+            : "ChatGPT was updated or restarted on its own, so the debug port is gone and injection is off.\n\nRestart ChatGPT now to restore dictation and the settings panel? Unsent input will be lost.\n\nChoose No to keep running without injection; you will not be asked again this session.";
+        return MessageBox(IntPtr.Zero, message, ProductName, MbYesNo | MbIconQuestion | MbDefaultButton2) == 6;
     }
 
     private static async Task WaitForCodexExitAsync(CancellationToken cancellationToken)
@@ -684,7 +734,24 @@ internal static class Program
         return Process.Start(info) ?? throw new InvalidOperationException("Could not start the bundle patch helper.");
     }
 
-    private static readonly Lazy<string[]> BundlePatterns = new(DiscoverBundlePatterns);
+    private static readonly object BundlePatternCacheLock = new();
+    private static string? BundlePatternCacheKey;
+    private static string[] BundlePatternCache = [];
+
+    // 客户端自更新会换成新的安装目录和 chunk 名；按 asar 路径 + 时间戳换缓存，
+    // 否则重启到新版本后仍按旧 chunk 名拦截，一个包都打不上。
+    private static string[] BundlePatterns()
+    {
+        var asar = FindAppAsar();
+        var key = asar is null ? "" : asar + "|" + File.GetLastWriteTimeUtc(asar).Ticks;
+        lock (BundlePatternCacheLock)
+        {
+            if (key == BundlePatternCacheKey) return BundlePatternCache;
+            BundlePatternCache = DiscoverBundlePatterns();
+            BundlePatternCacheKey = key;
+            return BundlePatternCache;
+        }
+    }
 
     private static readonly string[] BundleMarkers =
     {
@@ -738,7 +805,7 @@ internal static class Program
     }
 
     private static object[] PatchBundlePatterns() =>
-        BundlePatterns.Value.Select(urlPattern => (object)new { urlPattern, requestStage = "Response" }).ToArray();
+        BundlePatterns().Select(urlPattern => (object)new { urlPattern, requestStage = "Response" }).ToArray();
 
     private static string? FindAppAsar()
     {
