@@ -34,11 +34,16 @@ try {
       const live = [...new Set(seen.filter((value) => value.includes('≈')))];
       const answerChars = document.querySelector('#stream')?.textContent.length;
       const mounted = !!document.querySelector('#codex-context-panel .ccp-speed-val');
-      await wait(3500);
+      // The turn is still running: a quiet stretch must not hide the row.
+      await wait(2500);
+      const visibleWhileActive = shown();
+      const done = {...window.__codexRoot._internalRoot.current.memoizedProps.turn, status: 'complete'};
+      window.__codexRoot._internalRoot.current.memoizedProps.turn = done;
+      await wait(2000);
       const hiddenAfter = !shown();
       const pre = document.createElement('pre');
       pre.id = 'results';
-      pre.textContent = JSON.stringify({live, answerChars, hiddenAfter, mounted, seen});
+      pre.textContent = JSON.stringify({live, answerChars, visibleWhileActive, hiddenAfter, mounted, seen});
       document.body.append(pre);
     }, 1200);
   `;
@@ -78,7 +83,8 @@ try {
   const data = JSON.parse(match[1].replaceAll('&quot;', '"').replaceAll('&amp;', '&').replaceAll('&lt;', '<').replaceAll('&gt;', '>'));
   assert.ok(data.live.length >= 2, `reasoning did not move the estimate: ${data.live.join(', ')}`);
   assert.ok(data.answerChars < 60, 'the visible answer must stay unchanged during the reasoning phase');
-  assert.ok(data.hiddenAfter, 'speed row must disappear once reasoning stops');
+  assert.ok(data.visibleWhileActive, 'speed row must stay visible while the turn is still running');
+  assert.ok(data.hiddenAfter, 'speed row must disappear once the turn ends');
   console.log('Context panel reasoning speed passed');
 } finally {
   fs.rmSync(dir, {recursive: true, force: true, maxRetries: 5, retryDelay: 200});

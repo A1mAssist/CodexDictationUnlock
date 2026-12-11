@@ -15,7 +15,7 @@
  */
 (() => {
   "use strict";
-  const VERSION = "46";
+  const VERSION = "47";
   const PANEL_ID = "codex-context-panel";
   const helperConfig = __HELPER_CONFIG__;
   if (location.href.includes('avatar-overlay') || location.href.includes('quick-chat')) return;
@@ -512,7 +512,7 @@
     const WINDOW_MS = 3000;
     const PAUSE_MS = 1200;
     const CONTINUE_MS = 2000;
-    const HIDE_MS = 3000;
+    const IDLE_GRACE_MS = 1500;
     const MODEL_TYPES = new Set(["reasoning", "assistant-message", "agentMessage"]);
     const CJK = /[\u2e80-\u9fff\u3040-\u30ff\uac00-\ud7af\uf900-\ufaff]/;
     const itemTokens = new WeakMap();
@@ -523,6 +523,7 @@
     let phase = "idle";
     let value = 0;
     let lastGrowth = 0;
+    let lastActiveAt = 0;
     let sourceId = "";
     let activeTurnId = "";
     const message = () => {
@@ -630,8 +631,10 @@
       const reading = readings.get(winner);
       return { id: `turn:${winner}`, chars: reading.chars, tokens: reading.tokens };
     };
-    const reading = () => (value > 0 && lastGrowth > 0 &&
-      performance.now() - lastGrowth < HIDE_MS ? value : null);
+    // The row follows the thread, not the last chunk: while the turn is still
+    // running it stays put through tool waits and quiet moments, and only the
+    // end of the turn hides it.
+    const reading = () => (value > 0 && performance.now() - lastActiveAt < IDLE_GRACE_MS ? value : null);
     const paint = () => {
       const target = refs?.speedVal;
       const row = refs?.speed;
@@ -648,6 +651,7 @@
       samples = [];
       phase = "idle";
       value = 0;
+      lastActiveAt = 0;
       sourceId = "";
       activeTurnId = "";
       paint();
@@ -672,6 +676,7 @@
       let total = 0;
       let previous = null;
       if (turn) {
+        lastActiveAt = now;
         node = null;
         id = turn.id;
         length = turn.chars;
@@ -726,6 +731,7 @@
       const growth = total - first.tokens;
       const fresh = previous && total > previous.tokens + 0.25;
       if (fresh && growth > 0.75 && span >= 0.6) {
+        lastActiveAt = now;
         const raw = growth / span;
         value = phase === "live" ? value * 0.45 + raw * 0.55 : raw;
         phase = "live";
