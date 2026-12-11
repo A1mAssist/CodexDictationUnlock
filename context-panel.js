@@ -15,7 +15,7 @@
  */
 (() => {
   "use strict";
-  const VERSION = "47";
+  const VERSION = "48";
   const PANEL_ID = "codex-context-panel";
   const helperConfig = __HELPER_CONFIG__;
   if (location.href.includes('avatar-overlay') || location.href.includes('quick-chat')) return;
@@ -448,9 +448,16 @@
     .find((element) => element.getClientRects().length > 0);
   const threadId = () => {
     // 26.1029 的 composer 容器会保留上一次会话 id，必须先看侧栏当前选中项。
-    const selected = selectedThread()?.getAttribute("data-app-action-sidebar-thread-id") || "";
+    const row = selectedThread();
+    const selected = row?.getAttribute("data-app-action-sidebar-thread-id") || "";
+    // Threads opened from a project can still carry a client-side placeholder
+    // id; the archive attribute already points at the persisted conversation.
+    const archive = row?.getAttribute("data-sidebar-archive-thread-id") || "";
     const composer = document.querySelector("[data-above-composer-conversation-id]")?.getAttribute("data-above-composer-conversation-id") || "";
-    const match = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(selected || composer);
+    const source = selected.includes("client-new-thread:") && archive
+      ? archive
+      : selected || archive || composer;
+    const match = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i.exec(source);
     return match ? match[1] : "";
   };
   const threadTitle = () => {
