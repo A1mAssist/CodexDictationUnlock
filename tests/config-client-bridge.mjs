@@ -9,7 +9,8 @@ import {fileURLToPath} from 'node:url';
 
 const old = 'function Dm(e,t){let n=e.get(Om);if(n==null)throw Error(`AppServerManager RPC is not connected`);return n.forHost(t)}';
 const current = 'function KI(e,t){try{var n=GI();let r=e.get(HI,t),i=e.get(qI);if(i!=null&&r.status!==`disconnected`&&(r.status!==`unavailable`||!e.get(BI).includes(t)))try{return i.forHost(t)}catch{}let{client:a}=r;if(a!=null)return a.rpc;let o=e.get(JI,t);if(o!=null)return o;return deferred}catch(e){n.e=e}finally{n.d()}}';
-const sources = [old, current];
+const property = 'const resolver={V:function(e,t){let n={stack:[],error:void 0,hasError:!1};try{let s=e.get(HI,t),d=e.get(qI);if(null!=d&&"disconnected"!==s.status)try{return d.forHost(t)}catch{}let{client:h}=s;if(null!=h)return h.rpc;let f=e.get(JI,t);if(null!=f)return f;return deferred}finally{dispose(n)}}};globalThis.resolveClient=resolver.V;';
+const sources = [old, current, property];
 if (process.argv[3]) sources.push(fs.readFileSync(process.argv[3], 'utf8'));
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cdu-config-bridge-'));
 try {
@@ -38,9 +39,22 @@ try {
   const context = {Om:'manager'}; vm.createContext(context); vm.runInContext(patched[0], context);
   assert.equal(context.Dm({get:()=>({forHost:()=>rpc})}, 'local'), rpc);
   assert.equal(context.__CODEX_DICTATION_APP_SERVERS__.get('local'), rpc);
-  if (patched[2]) {
-    assert.equal(patched[2].split('let codexDictationClient=(()=>').length - 1, 1, 'current bundle matches exactly once');
-    const bundle = path.join(dir, 'patched.mjs'); fs.writeFileSync(bundle, patched[2]);
+  for (const route of ['manager', 'direct', 'cached', 'deferred']) {
+    let disposed = 0;
+    const ctx = {HI:'state',qI:'manager',JI:'cached',deferred:rpc,dispose(){disposed++;}};
+    vm.createContext(ctx); vm.runInContext(patched[2], ctx);
+    const scope = {get(key) {
+      if (key === 'state') return {status:'connected',client:route === 'direct' ? {rpc} : null};
+      if (key === 'manager') return {forHost(){if(route === 'manager') return rpc; throw Error('unavailable');}};
+      if (key === 'cached') return route === 'cached' ? rpc : null;
+    }};
+    assert.equal(ctx.resolveClient(scope, 'local'), rpc, route);
+    assert.equal(ctx.__CODEX_DICTATION_APP_SERVERS__.get('local'), rpc, route);
+    assert.equal(disposed, 1, `${route} property resolver disposal`);
+  }
+  if (patched[3]) {
+    assert.equal(patched[3].split('let codexDictationClient=(()=>').length - 1, 1, 'current bundle matches exactly once');
+    const bundle = path.join(dir, 'patched.mjs'); fs.writeFileSync(bundle, patched[3]);
     execFileSync(process.execPath, ['--check', bundle]);
   }
   console.log('Config bridge passed: old entry, all four new return paths, disposal, host isolation, and optional current-bundle syntax.');

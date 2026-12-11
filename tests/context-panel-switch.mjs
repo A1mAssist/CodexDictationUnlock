@@ -40,6 +40,7 @@ try {
         returned,
         hasContext: /Context|上下文/.test(text),
         hasPercent: /%/.test(text),
+        hasSpeed: text.includes('85 tok/s'),
       };
       const pre = document.createElement('pre');
       pre.id = 'results';
@@ -58,6 +59,7 @@ try {
     <script>
       window.__fetchBlocked = false;
       const sample = ${JSON.stringify(sample)};
+      sample.outputTokensPerSecond = 84.5;
       window.fetch = async () => {
         if (window.__fetchBlocked) return new Promise(() => {});
         return {ok: true, json: async () => JSON.parse(JSON.stringify(sample))};
@@ -80,6 +82,7 @@ try {
   const data = JSON.parse(match[1].replaceAll('&quot;', '"').replaceAll('&amp;', '&').replaceAll('&lt;', '<').replaceAll('&gt;', '>'));
   assert.ok(data.initial, 'panel did not mount for the first thread');
   assert.ok(data.hasContext && data.hasPercent, 'panel did not render context data');
+  assert.ok(data.hasSpeed, 'panel did not render output tokens per second');
   assert.ok(data.staysWithoutSidebar, 'panel disappeared when the sidebar selection was removed');
   assert.ok(data.hidden, 'panel stayed visible after leaving the thread');
   assert.ok(data.returned, 'panel did not return from cache with fetch blocked');

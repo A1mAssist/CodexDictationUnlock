@@ -36,6 +36,8 @@ try {
         inputBackground: provider ? getComputedStyle(provider).backgroundColor : '',
         buttonBackground: save ? getComputedStyle(save).backgroundColor : '',
         titleRootDisplay: title?.firstElementChild ? getComputedStyle(title.firstElementChild).display : '',
+        recordingsCollapsed: recent?.querySelector('[data-codex-dictation-recordings-toggle]')?.textContent === 'Show 2 recordings' &&
+          Array.from(recent.querySelectorAll('time')).every(stamp => getComputedStyle(stamp.closest('.row')).display === 'none'),
         order: !!asr && !!title && !!context && !!recent &&
           !!(asr.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING) &&
           !!(title.compareDocumentPosition(context) & Node.DOCUMENT_POSITION_FOLLOWING) &&
@@ -59,7 +61,10 @@ try {
       <div style="display:flex;align-items:center;justify-content:space-between;padding-bottom:14px"><div style="font-weight:600">Dictation</div></div>
       <div style="display:flex;flex-direction:column;gap:6px">
         <div class="card"><div class="row"><div><div style="font-weight:500">Dictation unavailable</div><div class="muted">Dictation is not available in your current configuration</div></div></div></div>
-        <div class="card"><div class="row"><div><div style="font-weight:500">Recent recordings</div><div class="muted">Your last 20 recordings are saved on this device</div></div><button type="button" style="border:0;background:transparent;padding:4px">Show 20 recordings</button></div></div>
+        <div class="card"><div class="row"><div><div style="font-weight:500">Recent recordings</div><div class="muted">Your last 20 recordings are saved on this device</div></div><button type="button" style="border:0;background:transparent;padding:4px">Show 20 recordings</button></div>
+          <div class="row"><time datetime="2026-12-06T00:00:00Z">Dec 6</time></div>
+          <div class="row"><time datetime="2026-12-05T00:00:00Z">Dec 5</time></div>
+        </div>
       </div>
     </section>
     <script>window.fetch=async()=>({ok:true,json:async()=>({provider:'aliyun',workspaceId:'ws-test',hasApiKey:true,ready:true,title:{mode:'off',available:true,hasApiKey:true}})});</script>
@@ -89,6 +94,7 @@ try {
   assert.notEqual(data.inputBackground, 'rgba(0, 0, 0, 0)', 'fallback input has no surface');
   assert.notEqual(data.buttonBackground, 'rgba(0, 0, 0, 0)', 'fallback button has no surface');
   assert.equal(data.titleRootDisplay, 'block', 'title content root is not a block');
+  assert.ok(data.recordingsCollapsed, 'legacy recordings did not collapse');
   assert.ok(data.order, 'card order is wrong');
   console.log('Voice fallback layout passed');
 } finally {

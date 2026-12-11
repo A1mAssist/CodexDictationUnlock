@@ -1,6 +1,6 @@
 (() => {
   "use strict";
-  const version = "71";
+  const version = "72";
   const connectInfo = __CONNECT_INFO__;
   const helperConfig = __HELPER_CONFIG__;
   window.__CODEX_DICTATION_CONNECT_INFO__ = connectInfo;
@@ -162,6 +162,9 @@
     section.style.setProperty("display", "block", "important");
     section.style.setProperty("width", "100%", "important");
     section.style.setProperty("box-sizing", "border-box", "important");
+    if (!(parseFloat(getComputedStyle(referenceCard.parentElement).rowGap) > 0)) {
+      section.style.setProperty("margin-top", "6px", "important");
+    }
     const contentRoot = document.createElement("div");
     contentRoot.style.setProperty("display", "block", "important");
     contentRoot.style.setProperty("width", "100%", "important");
@@ -198,11 +201,9 @@
       .find((element) => visible(element) && /^(dictation|听写)$/i.test((element.textContent || "").trim()));
     const voiceSection = label?.closest("section");
     if (!voiceSection) return null;
-    // Prefer the first card in the native content stack. A control-based
-    // lookup can land on the header's action row and clone its horizontal
-    // layout into the injected form.
+    // The content is either a stack of cards or the rounded card itself.
     const content = voiceSection.children[1];
-    const fallbackCard = content?.firstElementChild || cardFor(voiceSection.querySelector("button")) ||
+    const fallbackCard = (content?.classList.contains("rounded-2xl") ? content : content?.firstElementChild) || cardFor(voiceSection.querySelector("button")) ||
       Array.from(voiceSection.querySelectorAll("div"))
         .find((element) => /(?:^|\s)rounded-2xl(?:\s|$)/.test(element.className || "")) || null;
     if (!fallbackCard) return null;
@@ -218,8 +219,10 @@
     const stamp = document.querySelector("time[datetime]");
     const section = stamp?.closest("section");
     const content = section && Array.from(section.children).find((child) => child.contains(stamp));
-    const group = content && Array.from(content.children).find((child) => child.contains(stamp));
-    const header = group?.firstElementChild;
+    const nestedGroup = content && Array.from(content.children).find((child) => child.contains(stamp));
+    // Current clients place the header beside the recordings group.
+    const group = nestedGroup?.firstElementChild?.contains(stamp) ? content : nestedGroup;
+    const header = group === content ? section?.firstElementChild : group?.firstElementChild;
     if (!group || !header || header.querySelector("time")) return;
     const rows = Array.from(group.children).filter((row) => row.querySelector("time"));
     if (rows.length < 2) {
@@ -272,13 +275,14 @@
 
   let lastFailureReason = "";
   const failureTitle = () => locale() === "zh"
-    ? (lastFailureReason === "helper" ? "听写失败 · Helper 连接失败" : lastFailureReason === "api" ? "听写失败 · ASR API 连接失败" : `听写失败 · ${lastFailureReason || "未知错误"}`)
-    : (lastFailureReason === "helper" ? "Unable to transcribe audio · Helper connection failed" : lastFailureReason === "api" ? "Unable to transcribe audio · ASR API connection failed" : `Unable to transcribe audio · ${lastFailureReason || "Unknown error"}`);
+    ? (lastFailureReason === "helper" ? "听写失败 · Helper 连接失败" : lastFailureReason === "quota" ? "听写失败 · 豆包输入法并发已满" : lastFailureReason === "api" ? "听写失败 · ASR API 连接失败" : `听写失败 · ${lastFailureReason || "未知错误"}`)
+    : (lastFailureReason === "helper" ? "Unable to transcribe audio · Helper connection failed" : lastFailureReason === "quota" ? "Unable to transcribe audio · Doubao concurrency limit reached" : lastFailureReason === "api" ? "Unable to transcribe audio · ASR API connection failed" : `Unable to transcribe audio · ${lastFailureReason || "Unknown error"}`);
   const rememberFailure = (message) => {
     const value = String(message || "").replace(/\s+/g, " ").trim();
     if (!value) return;
     const lower = value.toLowerCase();
-    lastFailureReason = /helper|failed to fetch|err_connection|websocket|network|connect/.test(lower) ? "helper"
+    lastFailureReason = /concurrency quota|quota exceeded/.test(lower) ? "quota"
+      : /helper|failed to fetch|err_connection|websocket|network|connect/.test(lower) ? "helper"
       : /api|aliyun|volc|dashscope|unauthor|forbidden|timeout|asr/.test(lower) ? "api" : value.slice(0, 80);
   };
   const replaceFailureTitle = () => {
@@ -465,13 +469,19 @@
   globalThis.__CODEX_TITLE_ROUTER__ = {
     version,
     title(conversation, args) {
-      const prompt = String(args?.prompt || "");
-      if (!prompt || !titleSettings || titleSettings.mode === "off" || titleSettings.available === false) return void 0;
-      return requestTitle({
-        prompt,
-        model: typeof conversation?.latestModel === "string" ? conversation.latestModel : null,
-        provider: typeof conversation?.modelProvider === "string" ? conversation.modelProvider : null,
-      });
+      const value = args?.prompt;
+      if (!value || !titleSettings || titleSettings.mode === "off" || titleSettings.available === false) return void 0;
+      return (async () => {
+        const current = typeof conversation === "function" ? await conversation() : conversation;
+        if (typeof conversation === "function" && !current) return null;
+        const prompt = await (typeof value === "function" ? value() : value);
+        if (typeof prompt !== "string" || !prompt.trim()) return null;
+        return requestTitle({
+          prompt,
+          model: typeof current?.latestModel === "string" ? current.latestModel : null,
+          provider: typeof current?.modelProvider === "string" ? current.modelProvider : null,
+        });
+      })();
     },
   };
   readTitleSettings(true).catch(() => {});

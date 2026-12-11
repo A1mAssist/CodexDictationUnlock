@@ -49,6 +49,9 @@ internal static class ContextPanel
         internal Usage? Usage;
         internal long? LastTotalTokens;
         internal long? TaskStartTotalTokens;
+        internal string? SpeedTurnId;
+        internal long? SpeedStartMs;
+        internal double? OutputTokensPerSecond;
 
         internal void Reset()
         {
@@ -61,11 +64,14 @@ internal static class ContextPanel
             Usage = null;
             LastTotalTokens = null;
             TaskStartTotalTokens = null;
+            SpeedTurnId = null;
+            SpeedStartMs = null;
+            OutputTokensPerSecond = null;
         }
     }
 
     internal sealed record Rollout(SessionMeta? Meta, IReadOnlyList<Turn> Turns, Usage? Usage, IReadOnlyList<Compaction> Compactions,
-        double? RecentGrowthTokens);
+        double? RecentGrowthTokens, double? OutputTokensPerSecond);
     internal sealed record ContextBand(string Key, string Label, string Zh, long Tokens, double Pct, string Color);
     internal sealed record ContextProvider(long? InputTokens, long? CachedInputTokens, long? OutputTokens, long? ReasoningOutputTokens,
         long? ContextWindow, long? UsedTokens, double? UsedPct);
@@ -73,7 +79,7 @@ internal static class ContextPanel
     internal sealed record ContextSlice(string Key, string Label, string Zh, long Tokens);
     internal sealed record ContextSnapshot(string ThreadId, string Name, string UpdatedAt, IReadOnlyList<ContextBand> Bands,
         IReadOnlyList<ContextSlice> InjectBands, ContextProvider Provider, IReadOnlyList<ContextCompaction> Compactions,
-        int CompactionCount, long UntrackedTokens, double? RecentGrowthTokens, bool HasConversation);
+        int CompactionCount, long UntrackedTokens, double? RecentGrowthTokens, bool HasConversation, double? OutputTokensPerSecond);
 
     internal static string SessionsRoot() => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex", "sessions");
 
@@ -152,7 +158,8 @@ internal static class ContextPanel
             rollout.Compactions.Count,
             untracked,
             rollout.RecentGrowthTokens,
-            hasConversation);
+            hasConversation,
+            rollout.OutputTokensPerSecond);
     }
 
     internal static double TextTokens(string? text) =>
@@ -392,7 +399,7 @@ internal static class ContextPanel
     }
     private static Rollout Snapshot(ParseState state) =>
         new(state.Meta, state.Turns.ToArray(), state.Usage, state.Compactions.ToArray(),
-            state.Growth.Count == 0 ? null : state.Growth.Average());
+            state.Growth.Count == 0 ? null : state.Growth.Average(), state.OutputTokensPerSecond);
 
     private static void ConsumeLine(ParseState state, string line)
     {
@@ -458,6 +465,22 @@ internal static class ContextPanel
                 state.TaskStartTotalTokens = state.LastTotalTokens;
                 break;
             }
+            // Generation speed is response output tokens over the time from the
+            // first reasoning/reply item to the usage record. Tool waits sit
+            // outside that window, so they do not dilute the number.
+            case "event_msg" when GetString(payload, "type") == "item_completed":
+            {
+                var turnId = GetString(payload, "turn_id");
+                if (!string.Equals(turnId, state.SpeedTurnId, StringComparison.Ordinal))
+                {
+                    state.SpeedTurnId = turnId;
+                    state.SpeedStartMs = null;
+                }
+                var itemType = payload.TryGetProperty("item", out var item) ? GetString(item, "type") : null;
+                if (state.SpeedStartMs is null && itemType is "Reasoning" or "AgentMessage")
+                    state.SpeedStartMs = GetLong(payload, "started_at_ms");
+                break;
+            }
             case "event_msg" when GetString(payload, "type") is "task_complete" or "turn_aborted":
             {
                 if (state.TaskStartTotalTokens is long start && state.LastTotalTokens is long end && end > start)
@@ -466,6 +489,27 @@ internal static class ContextPanel
                     while (state.Growth.Count > 5) state.Growth.Dequeue();
                 }
                 state.TaskStartTotalTokens = null;
+                break;
+            }
+            case "token_usage_record":
+            {
+                var turnId = GetString(payload, "turn_id");
+                if (!string.Equals(turnId, state.SpeedTurnId, StringComparison.Ordinal))
+                {
+                    state.SpeedTurnId = turnId;
+                    state.SpeedStartMs = null;
+                }
+                var usage = payload.TryGetProperty("usage", out var value) && value.ValueKind == JsonValueKind.Object ? value : default;
+                var output = GetLong(usage, "output_tokens");
+                if (output is > 0 && state.SpeedStartMs is long start &&
+                    DateTimeOffset.TryParse(GetString(root, "timestamp"), CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var completed))
+                {
+                    var seconds = (completed.ToUnixTimeMilliseconds() - start) / 1000.0;
+                    if (seconds is >= 0.25 and <= 600)
+                        state.OutputTokensPerSecond = Math.Round(output.Value / seconds, 1);
+                }
+                state.SpeedStartMs = null;
                 break;
             }
             case "event_msg" when GetString(payload, "type") == "token_count":
@@ -626,6 +670,48 @@ internal static class ContextPanel
             Check("incremental turns", cached.Turns.Count, full.Turns.Count);
             Check("incremental compaction count", cached.Compactions.Count, full.Compactions.Count);
             Check("initial parse", first.Turns.Count, 2);
+
+            var speedStart = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds();
+            var reasoningItem = JsonSerializer.Serialize(new
+            {
+                type = "event_msg", timestamp = "2026-01-01T00:00:10Z", ordinal = 6,
+                payload = new { type = "item_completed", turn_id = "speed-turn", started_at_ms = speedStart, completed_at_ms = speedStart + 10_000, item = new { type = "Reasoning" } }
+            });
+            var speedUsage = JsonSerializer.Serialize(new
+            {
+                type = "token_usage_record", timestamp = "2026-01-01T00:00:10Z", ordinal = 7,
+                payload = new { turn_id = "speed-turn", usage = new { output_tokens = 500, reasoning_output_tokens = 200 } }
+            });
+            File.AppendAllText(temp, reasoningItem + "\n" + speedUsage + "\n");
+            Check("output tokens per second", ReadRolloutCached(temp).OutputTokensPerSecond, 50d);
+
+            // A tool-only response has no reply start; it must not overwrite the
+            // last measurable generation speed or treat tool wait as generation.
+            var toolItem = JsonSerializer.Serialize(new
+            {
+                type = "event_msg", timestamp = "2026-01-01T00:00:50Z", ordinal = 8,
+                payload = new { type = "item_completed", turn_id = "speed-turn", started_at_ms = speedStart + 40_000, completed_at_ms = speedStart + 50_000, item = new { type = "CommandExecution" } }
+            });
+            var toolUsage = JsonSerializer.Serialize(new
+            {
+                type = "token_usage_record", timestamp = "2026-01-01T00:00:50Z", ordinal = 9,
+                payload = new { turn_id = "speed-turn", usage = new { output_tokens = 900 } }
+            });
+            File.AppendAllText(temp, toolItem + "\n" + toolUsage + "\n");
+            Check("tool-only response keeps speed", ReadRolloutCached(temp).OutputTokensPerSecond, 50d);
+
+            var replyItem = JsonSerializer.Serialize(new
+            {
+                type = "event_msg", timestamp = "2026-01-01T00:01:06Z", ordinal = 10,
+                payload = new { type = "item_completed", turn_id = "speed-turn", started_at_ms = speedStart + 60_000, completed_at_ms = speedStart + 66_000, item = new { type = "AgentMessage" } }
+            });
+            var replyUsage = JsonSerializer.Serialize(new
+            {
+                type = "token_usage_record", timestamp = "2026-01-01T00:01:06Z", ordinal = 11,
+                payload = new { turn_id = "speed-turn", usage = new { output_tokens = 600 } }
+            });
+            File.AppendAllText(temp, replyItem + "\n" + replyUsage + "\n");
+            Check("reply tokens per second", ReadRolloutCached(temp).OutputTokensPerSecond, 100d);
         }
         finally { try { File.Delete(temp); } catch { } }
 
@@ -647,6 +733,8 @@ internal static class ContextPanel
                 Check("real rollout full window adds up", context.Bands.Sum(band => band.Tokens), context.Provider.ContextWindow);
                 Check("real rollout provider percent", context.Provider.UsedPct,
                     Math.Round(context.Provider.UsedTokens.Value * 100.0 / context.Provider.ContextWindow.Value, 1));
+                if (context.OutputTokensPerSecond is double speed)
+                    Check("real rollout output speed is sane", speed is > 0 and < 2000, true);
                 checkedRollouts++;
             }
         }

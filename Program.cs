@@ -406,7 +406,7 @@ internal static class Program
                         if (targetWs is null || injectedTargets.Contains(targetWs) || (ContextPanelOnly && IsAvatarOverlay(codexTarget))) continue;
                         await InjectRuntimeAsync(targetWs, script, cancellationToken, !IsAvatarOverlay(codexTarget));
                         injectedTargets.Add(targetWs);
-                        Log($"CDP injection attached to {codexTarget?["url"]?.GetValue<string>() ?? "Codex page"}.");
+                        Log($"CDP runtime script attached to {codexTarget?["url"]?.GetValue<string>() ?? "Codex page"}.");
                     }
                     misses = 0;
                     recoveryOffered = false;
@@ -764,6 +764,7 @@ internal static class Program
         "AppServerManager RPC is not connected",
         "threadMetadataGeneration",
         "dictationStreaming",
+        "prepareStreaming",
         "usesComposerModelRollout?void 0:"
     };
 
@@ -785,13 +786,13 @@ internal static class Program
             var asar = FindAppAsar();
             if (asar is null)
             {
-                Log("Codex app.asar not found; falling back to legacy bundle names.");
+                Log("Codex frontend archive not found; falling back to legacy bundle names.");
                 return LegacyBundlePatterns;
             }
             var names = ScanAppBundles(asar);
             if (names.Length == 0)
             {
-                Log("No patchable bundles found in app.asar; falling back to legacy bundle names.");
+                Log("No patchable bundles found in " + Path.GetFileName(asar) + "; falling back to legacy bundle names.");
                 return LegacyBundlePatterns;
             }
             Log("Patchable bundles: " + string.Join(", ", names));
@@ -815,10 +816,21 @@ internal static class Program
             {
                 var module = process.MainModule?.FileName;
                 if (module is null) continue;
-                var asar = Path.Combine(Path.GetDirectoryName(module)!, "resources", "app.asar");
-                if (File.Exists(asar)) return asar;
+                var asar = FindFrontendArchive(Path.Combine(Path.GetDirectoryName(module)!, "resources"));
+                if (asar is not null) return asar;
             }
             catch { }
+        }
+        return null;
+    }
+
+    private static string? FindFrontendArchive(string resources)
+    {
+        // New clients ship renderer code separately; older clients keep it in app.asar.
+        foreach (var name in new[] { "webview.asar", "app.asar" })
+        {
+            var path = Path.Combine(resources, name);
+            if (File.Exists(path)) return path;
         }
         return null;
     }
@@ -837,8 +849,8 @@ internal static class Program
         using var header = JsonDocument.Parse(headerText);
         if (!header.RootElement.TryGetProperty("files", out var root) || !root.TryGetProperty("webview", out var webview)) return Array.Empty<string>();
         var markers = BundleMarkers.Select(Encoding.UTF8.GetBytes).ToArray();
-        // asar 头部：u32@12 是 JSON 长度，JSON 从偏移 16 开始，文件数据紧跟其后。
-        var dataStart = 16L + headerLength;
+        // JSON length excludes Pickle padding; payload starts after the full header block.
+        var dataStart = 8L + BinaryPrimitives.ReadUInt32LittleEndian(head.AsSpan(4));
         var names = new List<string>();
         Collect(webview);
         return names.ToArray();
@@ -928,13 +940,13 @@ internal static class Program
     private static void ValidateBundlePatch(string source, string patched)
     {
         if (ContainsDictationCapabilityGate(source)) ValidateDictationCapabilityPatch(patched);
-        if (source.Contains("dictation-stream-connect-info", StringComparison.Ordinal) && !patched.Contains("__CODEX_DICTATION_CONNECT_INFO__", StringComparison.Ordinal))
+        if (source.Contains("dictation-stream-connect-info", StringComparison.Ordinal) && source.Contains("websocketUrl", StringComparison.Ordinal) && !patched.Contains("__CODEX_DICTATION_CONNECT_INFO__", StringComparison.Ordinal))
             throw new InvalidDataException("Codex dictation connect-info injection point was not patched.");
         if (source.Contains("threadMetadataGeneration?.generateTitle", StringComparison.Ordinal) &&
             !string.Equals(source, PatchTitleRouter(source), StringComparison.Ordinal) &&
             !patched.Contains("__CODEX_TITLE_ROUTER__", StringComparison.Ordinal))
             throw new InvalidDataException("Codex title router injection point was not patched.");
-        if (source.Contains(".appServices?.dictationStreaming", StringComparison.Ordinal) && patched.Contains(".appServices?.dictationStreaming", StringComparison.Ordinal))
+        if (NativeDictationTransportPattern.IsMatch(patched))
             throw new InvalidDataException("Codex native dictation transport was not disabled.");
     }
 
@@ -1008,7 +1020,7 @@ internal static class Program
                 }
                 pausedRequests.Remove(requestId);
             }
-            if (!patchedGate) Log("Dictation capability gate was not seen in the loaded bundles.");
+            if (!patchedGate) throw new InvalidDataException("Dictation capability gate was not patched; only the runtime UI can be attached.");
         }
         finally
         {
@@ -1133,6 +1145,9 @@ internal static class Program
     // dictation 父能力带 requiresFirstPartyInference；API Key + 自定义 provider 会被它挡掉。
     private const string DictationFirstPartyGate = "dictation:{accessPolicy:`workspace-dictation`,requiresFirstPartyInference:!0,";
     private const string DictationFirstPartyUnlocked = "dictation:{accessPolicy:`workspace-dictation`,requiresFirstPartyInference:!1,";
+    private static readonly Regex NativeDictationTransportPattern = new(
+        @"(?<name>[$A-Za-z_][$\w]*)=(?<host>[$A-Za-z_][$\w]*)\.appServices\?\.dictationStreaming(?=[;,])",
+        RegexOptions.CultureInvariant);
 
     private static string PatchAppServerBridge(string source)
     {
@@ -1163,6 +1178,29 @@ internal static class Program
             }
             modernBridge = modernBridge.NextMatch();
         }
+        // 26.1111 把 resolver 改成对象属性形态 `V:function(scope,host){...}`，而且 body 里有多个 return。
+        // 包成 IIFE 统一收口，返回值照旧，同时把 client 挂到 window 供注入脚本读取配置。
+        var propertyBridge = Regex.Match(source, @"(?<fn>[$A-Za-z_][$\w]*):function\((?<scope>[$A-Za-z_][$\w]*),(?<host>[$A-Za-z_][$\w]*)\)\{let [$A-Za-z_][$\w]*=\{stack:\[\],error:void 0,hasError:!1\};try\{", RegexOptions.CultureInvariant);
+        while (propertyBridge.Success)
+        {
+            var signatureStart = source.IndexOf("function(", propertyBridge.Index, StringComparison.Ordinal);
+            var bodyStart = signatureStart < 0 ? -1 : source.IndexOf('{', signatureStart);
+            var bodyEnd = bodyStart < 0 ? -1 : FindBlockEnd(source, bodyStart);
+            if (bodyEnd > 0)
+            {
+                var scope = propertyBridge.Groups["scope"].Value;
+                var host = propertyBridge.Groups["host"].Value;
+                var body = source[(bodyStart + 1)..bodyEnd];
+                if (body.Contains(".forHost(", StringComparison.Ordinal))
+                {
+                    var name = propertyBridge.Groups["fn"].Value;
+                    var wrapper = name + ":function(" + scope + "," + host + "){let codexDictationClient=(()=>{" + body + "})();(globalThis.__CODEX_DICTATION_APP_SERVERS__??=new Map).set(" + host + ",codexDictationClient);globalThis.__CODEX_DICTATION_APP_SERVER__=codexDictationClient;return codexDictationClient}";
+                    source = source[..propertyBridge.Index] + wrapper + source[(bodyEnd + 1)..];
+                    break;
+                }
+            }
+            propertyBridge = propertyBridge.NextMatch();
+        }
         return source;
     }
 
@@ -1179,6 +1217,26 @@ internal static class Program
             if (marker < 0) return source;
             var open = source.IndexOf('(', marker);
             var close = open < 0 ? -1 : FindBlockEnd(source, open, '(', ')');
+            if (close < 0) return source;
+            var args = source[(open + 1)..close];
+            if (Regex.IsMatch(args, @"^\{\.\.\.[$A-Za-z_][$\w]*\.request,readOnlyAppToolAllowlist:[$A-Za-z_][$\w]*,prompt:", RegexOptions.CultureInvariant))
+            {
+                var prefixStart = Math.Max(0, marker - 120);
+                var returned = Regex.Match(source[prefixStart..marker], @"return (?<services>[$A-Za-z_][$\w]*\.appServices)$", RegexOptions.CultureInvariant);
+                // shortcut: scope lookup is bounded to 6 KB; revisit if the client's title function grows.
+                var ready = Regex.Matches(source[Math.Max(0, marker - 6000)..marker],
+                    @"(?<ready>[$A-Za-z_][$\w]*)=[$A-Za-z_][$\w]*\.then\(async function\(\{conversationId:(?<id>[$A-Za-z_][$\w]*),cwd:[$A-Za-z_][$\w]*\}\)\{let\[[^\]]+\]=await Promise\.all\(\[(?<store>[$A-Za-z_][$\w]*)\.getCachedConversationMetadata\(\k<id>\),\k<store>\.getHostId\(\)\]\)",
+                    RegexOptions.CultureInvariant).Cast<Match>().LastOrDefault();
+                if (returned.Success && ready is not null)
+                {
+                    var start = prefixStart + returned.Groups["services"].Index;
+                    var conversationGetter = "()=>" + ready.Groups["ready"].Value + ".then(__codexTitleState=>__codexTitleState?" + ready.Groups["store"].Value + ".getCachedConversationMetadata(__codexTitleState.conversationId):null)";
+                    var modernReplacement = "(__codexTitleArgs=>globalThis.__CODEX_TITLE_ROUTER__?.title?.(" + conversationGetter + ",__codexTitleArgs)??" + returned.Groups["services"].Value + ".threadMetadataGeneration?.generateTitle(__codexTitleArgs))(" + args + ")";
+                    source = source[..start] + modernReplacement + source[(close + 1)..];
+                    search = start + modernReplacement.Length;
+                    continue;
+                }
+            }
             var awaitIndex = source.LastIndexOf("await ", marker, StringComparison.Ordinal);
             if (close < 0 || awaitIndex < 0 || marker - awaitIndex > 120)
             {
@@ -1214,7 +1272,12 @@ internal static class Program
             RegexOptions.CultureInvariant);
         source = Regex.Replace(source, @"o\s*=\s*[$A-Za-z_][$\w]*\?\.dictationStreaming\s*,\s*s", "o=null,s", RegexOptions.CultureInvariant);
         // 26.1029 把原生传输换成 appServices?.dictationStreaming；置空才会走我们的 connect-info。
-        source = Regex.Replace(source, @"(?<name>[$A-Za-z_][$\w]*)=(?<host>[$A-Za-z_][$\w]*)\.appServices\?\.dictationStreaming(?=[;,])", "${name}=null", RegexOptions.CultureInvariant);
+        source = NativeDictationTransportPattern.Replace(source, "${name}=null");
+        // Keep the helper's /dictation endpoint when the native v2 transcription rollout is enabled.
+        source = Regex.Replace(source,
+            @"return this\.options\.useTranscriptionServer&&(?=\([$A-Za-z_][$\w]*\.pathname=new URL\(""v2/stream"")",
+            "return !globalThis.__CODEX_DICTATION_CONNECT_INFO__&&this.options.useTranscriptionServer&&",
+            RegexOptions.CultureInvariant);
         var authIndex = source.IndexOf(DictationAuthGate, StringComparison.Ordinal);
         if (authIndex >= 0) source = source.Remove(authIndex, DictationAuthGate.Length).Insert(authIndex, "return{isLoading:!1,isError:!1,isCapable:!0}");
         var index = source.IndexOf(DictationCapabilityGate, StringComparison.Ordinal);
@@ -1233,6 +1296,12 @@ internal static class Program
         source = Regex.Replace(source,
             @"let t=e\$\?\(0,[$A-Za-z_][$\w]*\.[$A-Za-z_][$\w]*\)\([^;]{0,160}\)\?\?[^;]{0,160}:eB;",
             "let t=!0;",
+            RegexOptions.CultureInvariant);
+        // 26.1111：composer 的流式开关从 streamingEnabled prop 挪到了 193594 里的 feature 判断，
+        // 不钉死会退回"录音后整段上传"的旧路径，helper 收不到 WebSocket。
+        source = Regex.Replace(source,
+            @"let (?<name>[$A-Za-z_][$\w]*)=(?<flag>[$A-Za-z_][$\w]*)\?\(0,(?<module>[$A-Za-z_][$\w]*)\.(?<method>[$A-Za-z_][$\w]*)\)?\([^;]{0,200}\)\?\?[^;]{0,200}:(?<fallback>[$A-Za-z_][$\w]*);(?=[\s\S]{0,800}?prepareStreaming\(""composer"")",
+            "let ${name}=!0;",
             RegexOptions.CultureInvariant);
         index = source.IndexOf(GlobalDictationCapabilityGate, StringComparison.Ordinal);
         if (index >= 0) source = source.Remove(index, GlobalDictationCapabilityGate.Length).Insert(index, "return{isLoading:!1,isError:!1,isCapable:!0}");
@@ -1809,7 +1878,13 @@ internal static class Program
         var patchedDeferredBridge = PatchContextPanelSource(deferredConfigBridgeSource);
         if (!patchedDeferredBridge.Contains("__CODEX_DICTATION_APP_SERVERS__", StringComparison.Ordinal) || !patchedDeferredBridge.Contains("__CODEX_DICTATION_APP_SERVER__", StringComparison.Ordinal))
             throw new Exception("Codex deferred config bridge patch is invalid.");
-        if (!DictationSession.StartedEvent("session", 1).Contains("transcript_delivery_mode\":\"segment", StringComparison.Ordinal)) throw new Exception("Streaming transcript mode is invalid.");
+        using (var started = JsonDocument.Parse(DictationSession.StartedEvent("session", 1)))
+        {
+            var streamConfig = started.RootElement.GetProperty("session").GetProperty("config");
+            if (streamConfig.GetProperty("transcript_delivery_mode").GetString() != "segment" ||
+                streamConfig.GetProperty("session_asset_mode").GetString() != "none")
+                throw new Exception("Streaming transcript or recording asset mode is invalid.");
+        }
         var activationManager = (IApplicationActivationManager)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("45BA127D-10A8-46EA-8AB7-56EA9078943C"))!)!;
         Marshal.ReleaseComObject(activationManager);
         var injection = LoadInjectionScript(12345, "codex-dictation.test");
@@ -1887,28 +1962,41 @@ internal static class Program
         var controllerFixture = "class C{constructor(e){this.view=e,this.dictation=new E.Ip(e,()=>this.isInputActive)}insertDictationText(e){}}";
         if (!PatchComposerRegistration(controllerFixture).Contains("__CODEX_DICTATION_REGISTER_COMPOSER__?.(this)", StringComparison.Ordinal))
             throw new Exception("Composer controller registration is invalid.");
-        // app.asar 头解析 + 锚点反查：用合成 asar 断言偏移计算。
-        var asarPath = Path.Combine(Path.GetTempPath(), $"codex-dictation-{Guid.NewGuid():N}.asar");
+        var archiveDirectory = Directory.CreateTempSubdirectory("codex-dictation-asar-").FullName;
+        var asarPath = Path.Combine(archiveDirectory, "app.asar");
+        var webviewPath = Path.Combine(archiveDirectory, "webview.asar");
         try
         {
-            var payload = Encoding.UTF8.GetBytes("export const marker=\"insertDictationText\";" + new string(' ', 25_000));
+            if (FindFrontendArchive(archiveDirectory) is not null) throw new Exception("Missing archive was not detected.");
+            var payload = Encoding.UTF8.GetBytes("prepareStreaming(\"composer\");" + new string(' ', 25_000));
             var headerJson = "{\"files\":{\"webview\":{\"files\":{\"assets\":{\"files\":{\"123.abc.js\":{\"size\":" + payload.Length + ",\"offset\":\"0\"}}}}}}}";
-            while (Encoding.UTF8.GetByteCount(headerJson) % 4 != 0) headerJson += " ";
+            while (Encoding.UTF8.GetByteCount(headerJson) % 4 != 1) headerJson += " ";
             var headerBytes = Encoding.UTF8.GetBytes(headerJson);
+            var padding = new byte[3];
             using (var stream = File.Create(asarPath))
             {
                 var prefix = new byte[16];
                 BinaryPrimitives.WriteUInt32LittleEndian(prefix.AsSpan(0, 4), 4);
-                BinaryPrimitives.WriteUInt32LittleEndian(prefix.AsSpan(4, 4), (uint)headerBytes.Length + 8);
-                BinaryPrimitives.WriteUInt32LittleEndian(prefix.AsSpan(8, 4), (uint)headerBytes.Length + 4);
+                BinaryPrimitives.WriteUInt32LittleEndian(prefix.AsSpan(4, 4), (uint)(headerBytes.Length + padding.Length + 8));
+                BinaryPrimitives.WriteUInt32LittleEndian(prefix.AsSpan(8, 4), (uint)(headerBytes.Length + padding.Length + 4));
                 BinaryPrimitives.WriteUInt32LittleEndian(prefix.AsSpan(12, 4), (uint)headerBytes.Length);
                 stream.Write(prefix);
                 stream.Write(headerBytes);
+                stream.Write(padding);
                 stream.Write(payload);
             }
             if (ScanAppBundles(asarPath) is not ["123.abc.js"]) throw new Exception("asar bundle discovery is invalid.");
+            if (FindFrontendArchive(archiveDirectory) != asarPath) throw new Exception("Legacy frontend archive was not selected.");
+            File.Copy(asarPath, webviewPath);
+            if (FindFrontendArchive(archiveDirectory) != webviewPath || ScanAppBundles(webviewPath) is not ["123.abc.js"])
+                throw new Exception("Split frontend archive discovery is invalid.");
         }
-        finally { File.Delete(asarPath); }
+        finally
+        {
+            File.Delete(asarPath);
+            File.Delete(webviewPath);
+            Directory.Delete(archiveDirectory);
+        }
         // composer 锚点漂移防护：用最小的合成片段断言两个锚点都能被替换。
         var composerFixture = "let p;t[0]===r?p=t[1]:(p=async e=>{l.current&&!r.view.isDestroyed&&await r.dictation.finish(e)===`not-active`&&l.current&&!r.view.isDestroyed&&r.insertDictationText(e)},t[0]=r,t[1]=p);async function HWe(e,t,n,r){if(r||await VWe(e,t,n)===`not-active`){if(t.view.dom.isConnected){r?t.appendText(n):t.insertDictationText(n);return}}}";
         if (Regex.Matches(PatchComposerRegistration(composerFixture), @"__CODEX_DICTATION_REGISTER_COMPOSER__\?\.").Count != 2)
@@ -2235,20 +2323,7 @@ internal sealed class DictationSession(WebSocket client, Program.Config config, 
     private async Task RunDoubaoImeAsync(int inputRate, CancellationTokenSource linked)
     {
         var credentials = await DoubaoImeCredentials.GetAsync(linked.Token);
-        using var upstream = new ClientWebSocket();
-        upstream.Options.SetRequestHeader("User-Agent", DoubaoImeCredentials.UserAgent);
-        upstream.Options.SetRequestHeader("proto-version", "v2");
-        upstream.Options.SetRequestHeader("x-custom-keepalive", "true");
         var requestId = Guid.NewGuid().ToString();
-        var uri = new Uri("wss://frontier-audio-ime-ws.doubao.com/ocean/api/v1/ws?aid=401734&device_id=" + Uri.EscapeDataString(credentials.DeviceId));
-        using (var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(linked.Token))
-        {
-            connectTimeout.CancelAfter(TimeSpan.FromSeconds(10));
-            await upstream.ConnectAsync(uri, connectTimeout.Token);
-        }
-        Program.Log("Doubao IME upstream connected.");
-        await SendDoubaoRequestAsync(upstream, credentials.Token, "StartTask", null, null, requestId, DoubaoImeProtocol.FrameState.Unspecified, linked.Token);
-        await WaitForDoubaoMessageAsync(upstream, "TaskStarted", linked.Token);
         var sessionConfig = JsonSerializer.Serialize(new
         {
             audio_info = new { channel = 1, format = "speech_opus", sample_rate = 16000 },
@@ -2264,8 +2339,7 @@ internal sealed class DictationSession(WebSocket client, Program.Config config, 
                 input_mode = "tool"
             }
         });
-        await SendDoubaoRequestAsync(upstream, credentials.Token, "StartSession", sessionConfig, null, requestId, DoubaoImeProtocol.FrameState.Unspecified, linked.Token);
-        await WaitForDoubaoMessageAsync(upstream, "SessionStarted", linked.Token);
+        using var upstream = await ConnectDoubaoImeAsync(credentials, requestId, sessionConfig, linked.Token);
         await SendClientAsync(StartedEvent(_sessionId, NextSequence()), linked.Token);
         var resampler = new Pcm16Resampler(inputRate, 16000);
         var frameBuffer = new DoubaoImeFrameBuffer();
@@ -2310,6 +2384,44 @@ internal sealed class DictationSession(WebSocket client, Program.Config config, 
         linked.Cancel();
         await IgnoreCancellation(upstreamEvents);
         Program.Log($"Doubao IME session ended; audioChunks={audioChunks}.");
+    }
+
+    // Retry only explicit quota rejections during the handshake.
+    private async Task<ClientWebSocket> ConnectDoubaoImeAsync(DoubaoImeCredentials credentials, string requestId, string sessionConfig, CancellationToken cancellationToken)
+    {
+        var uri = new Uri("wss://frontier-audio-ime-ws.doubao.com/ocean/api/v1/ws?aid=401734&device_id=" + Uri.EscapeDataString(credentials.DeviceId));
+        for (var attempt = 1; ; attempt++)
+        {
+            var socket = new ClientWebSocket();
+            socket.Options.SetRequestHeader("User-Agent", DoubaoImeCredentials.UserAgent);
+            socket.Options.SetRequestHeader("proto-version", "v2");
+            socket.Options.SetRequestHeader("x-custom-keepalive", "true");
+            try
+            {
+                using (var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                {
+                    connectTimeout.CancelAfter(TimeSpan.FromSeconds(10));
+                    await socket.ConnectAsync(uri, connectTimeout.Token);
+                }
+                await SendDoubaoRequestAsync(socket, credentials.Token, "StartTask", null, null, requestId, DoubaoImeProtocol.FrameState.Unspecified, cancellationToken);
+                await WaitForDoubaoMessageAsync(socket, "TaskStarted", cancellationToken);
+                await SendDoubaoRequestAsync(socket, credentials.Token, "StartSession", sessionConfig, null, requestId, DoubaoImeProtocol.FrameState.Unspecified, cancellationToken);
+                await WaitForDoubaoMessageAsync(socket, "SessionStarted", cancellationToken);
+                Program.Log("Doubao IME upstream connected.");
+                return socket;
+            }
+            catch (Exception error) when (attempt < 4 && error.Message.Contains("concurrency quota", StringComparison.OrdinalIgnoreCase))
+            {
+                socket.Dispose();
+                Program.Log($"Doubao IME quota busy; retrying ({attempt}/3).");
+                await Task.Delay(TimeSpan.FromMilliseconds(600 * attempt), cancellationToken);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
     }
 
     private static Task SendDoubaoRequestAsync(ClientWebSocket upstream, string token, string method, string? payload, byte[]? audio, string requestId, DoubaoImeProtocol.FrameState state, CancellationToken cancellationToken) =>
@@ -2733,14 +2845,14 @@ internal sealed class DictationSession(WebSocket client, Program.Config config, 
     {
         type = "session.started",
         sequence_no = sequence,
-        session = new { session_id = sessionId, status = "active", config = new { provider_mode = "streaming_sse", transcript_delivery_mode = "segment" } }
+        session = new { session_id = sessionId, status = "active", config = new { provider_mode = "streaming_sse", transcript_delivery_mode = "segment", session_asset_mode = "none" } }
     });
 
     internal static string ClosedEvent(string sessionId, int sequence) => JsonSerializer.Serialize(new
     {
         type = "session.updated",
         sequence_no = sequence,
-        session = new { session_id = sessionId, status = "closed", config = new { provider_mode = "streaming_sse", transcript_delivery_mode = "segment" } }
+        session = new { session_id = sessionId, status = "closed", config = new { provider_mode = "streaming_sse", transcript_delivery_mode = "segment", session_asset_mode = "none" } }
     });
 }
 
