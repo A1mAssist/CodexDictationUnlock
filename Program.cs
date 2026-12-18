@@ -363,6 +363,7 @@ internal static class Program
         var bundlePatchedTargets = new HashSet<string>(StringComparer.Ordinal);
         var misses = 0;
         var recoveryOffered = false;
+        var lastCodexPid = 0;
         while (!cancellationToken.IsCancellationRequested)
         {
             try
@@ -420,6 +421,12 @@ internal static class Program
                 if (misses == 1 || misses % 20 == 0)
                     Log($"CDP injection unavailable on port {debugPort}: {error.Message}");
             }
+            var codexProcesses = GetCodexProcesses();
+            var codexPid = codexProcesses.FirstOrDefault()?.Id ?? 0;
+            var codexChanged = codexPid != lastCodexPid;
+            foreach (var process in codexProcesses) process.Dispose();
+            if (codexPid == 0 || (lastCodexPid != 0 && codexChanged)) recoveryOffered = false;
+            lastCodexPid = codexPid;
             // 客户端自我更新会换掉带调试参数的进程，旧端口从此不再监听。
             // 连续失败 60 秒后问一次是否重启；重启后换新端口继续注入。
             if (misses >= 20 && !recoveryOffered)
@@ -478,11 +485,13 @@ internal static class Program
         const uint MbYesNo = 0x00000004;
         const uint MbIconQuestion = 0x00000020;
         const uint MbDefaultButton2 = 0x00000100;
+        const uint MbSetForeground = 0x00010000;
+        const uint MbTopMost = 0x00040000;
         var isChinese = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.Equals("zh", StringComparison.OrdinalIgnoreCase);
         var message = isChinese
             ? "ChatGPT 已更新或自行重启，调试端口已断开，听写和界面注入都已失效。\n\n是否现在重启 ChatGPT 恢复注入？未发送的输入会丢失。\n\n选择“否”将保持现状，本次运行不再询问。"
             : "ChatGPT was updated or restarted on its own, so the debug port is gone and injection is off.\n\nRestart ChatGPT now to restore dictation and the settings panel? Unsent input will be lost.\n\nChoose No to keep running without injection; you will not be asked again this session.";
-        return MessageBox(IntPtr.Zero, message, ProductName, MbYesNo | MbIconQuestion | MbDefaultButton2) == 6;
+        return MessageBox(IntPtr.Zero, message, ProductName, MbYesNo | MbIconQuestion | MbDefaultButton2 | MbSetForeground | MbTopMost) == 6;
     }
 
     private static async Task WaitForCodexExitAsync(CancellationToken cancellationToken)
@@ -523,6 +532,8 @@ internal static class Program
         const uint MbYesNo = 0x00000004;
         const uint MbIconQuestion = 0x00000020;
         const uint MbDefaultButton2 = 0x00000100;
+        const uint MbSetForeground = 0x00010000;
+        const uint MbTopMost = 0x00040000;
         var isChinese = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.Equals("zh", StringComparison.OrdinalIgnoreCase);
         var title = ProductName;
         var message = isChinese
@@ -532,7 +543,7 @@ internal static class Program
             : ContextPanelOnly
                 ? $"Detected {processCount} ChatGPT process(es) and {helperCount} existing helper process(es).\n\nClose them and restart with the context panel?\n\nChoose No to exit without changing existing processes."
                 : $"Detected {processCount} ChatGPT process(es) and {helperCount} existing helper process(es).\n\nClose them and restart with the dictation patch?\n\nChoose No to exit without changing existing processes.";
-        return MessageBox(IntPtr.Zero, message, title, MbYesNo | MbIconQuestion | MbDefaultButton2) == 6;
+        return MessageBox(IntPtr.Zero, message, title, MbYesNo | MbIconQuestion | MbDefaultButton2 | MbSetForeground | MbTopMost) == 6;
     }
 
     private static async Task CloseExistingHelpersAsync(Process[] processes)
@@ -966,6 +977,8 @@ internal static class Program
         if (ContainsDictationCapabilityGate(source)) ValidateDictationCapabilityPatch(patched);
         if (source.Contains("dictation-stream-connect-info", StringComparison.Ordinal) && source.Contains("websocketUrl", StringComparison.Ordinal) && !patched.Contains("__CODEX_DICTATION_CONNECT_INFO__", StringComparison.Ordinal))
             throw new InvalidDataException("Codex dictation connect-info injection point was not patched.");
+        if (source.Contains("dictation_surface", StringComparison.Ordinal) && source.Contains("websocketUrl", StringComparison.Ordinal) && !patched.Contains("__CODEX_DICTATION_CONNECT_INFO__", StringComparison.Ordinal))
+            throw new InvalidDataException("Codex dictation stream connect-info call was not patched.");
         if (source.Contains("threadMetadataGeneration?.generateTitle", StringComparison.Ordinal) &&
             !string.Equals(source, PatchTitleRouter(source), StringComparison.Ordinal) &&
             !patched.Contains("__CODEX_TITLE_ROUTER__", StringComparison.Ordinal))
@@ -1164,6 +1177,7 @@ internal static class Program
     // 26.1029 的 dictation 能力门改成比较 authMethod 且用双引号。
     private const string DictationAuthGate = "return{isLoading:a,isError:!1,isCapable:!a&&n&&\"chatgpt\"===i}";
     private const string GlobalDictationCapabilityGate = "return{isLoading:t,isError:!1,isCapable:!t&&(n!=null||i===!1)&&(n!==`chatgpt`||r!==!1)}";
+    private const string GlobalDictationCapabilityGateV2 = "return{isLoading:t,isError:!1,isCapable:!t&&(null!=n||!1===i)&&(\"chatgpt\"!==n||!1!==r)}";
     // 26.1016.8622 起，ChatGPT 输入框的听写按钮走 dictation.chatgpt，不再走 dictation.composer。
     private const string ChatGptDictationCapabilityGate = "if(n.isLoading||n.isError||!n.enabled)return{isLoading:n.isLoading,isError:n.isError,isCapable:!1};let r=n.workspaceRestrictionLoading;return{isLoading:r,isError:!1,isCapable:!r&&!n.disabledForWorkspace}";
     // dictation 父能力带 requiresFirstPartyInference；API Key + 自定义 provider 会被它挡掉。
@@ -1225,6 +1239,11 @@ internal static class Program
             }
             propertyBridge = propertyBridge.NextMatch();
         }
+        // 26.1215: AppServerManager 的客户端出口改成对象属性 forHost:e=>$(e).client。
+        source = Regex.Replace(source,
+            @"forHost:(?<host>[$A-Za-z_][$\w]*)=>(?<caller>[$A-Za-z_][$\w]*)\(\k<host>\)\.client",
+            "forHost:${host}=>{let codexDictationClient=${caller}(${host}).client;(globalThis.__CODEX_DICTATION_APP_SERVERS__??=new Map).set(${host},codexDictationClient);globalThis.__CODEX_DICTATION_APP_SERVER__=codexDictationClient;return codexDictationClient}",
+            RegexOptions.CultureInvariant);
         return source;
     }
 
@@ -1294,6 +1313,11 @@ internal static class Program
             @"async function(?<name> [$A-Za-z_][$\w]*)?\(\)\{return\(await (?<client>[$A-Za-z_][$\w]*(?:\.[$A-Za-z_][$\w]*)*)\.getInstance\(\)\.post\((?<quote>[`""])/codex/dictation-stream-connect-info\k<quote>,void 0\)\)\.body\}",
             "async function${name}(){return globalThis.__CODEX_DICTATION_CONNECT_INFO__??(await ${client}.getInstance().post(\"/codex/dictation-stream-connect-info\",void 0)).body}",
             RegexOptions.CultureInvariant);
+        // 26.1215: connect-info 改走生成的 API 客户端，结果解构出 {websocketUrl, protocols}。
+        source = Regex.Replace(source,
+            @"(?<call>[$A-Za-z_][$\w]*(?:\.[$A-Za-z_][$\w]*)*)\((?<signal>[$A-Za-z_][$\w]*)\.signal\)\.then\(\(\{websocketUrl:(?<ws>[$A-Za-z_][$\w]*),protocols:(?<protocols>[$A-Za-z_][$\w]*)\}\)=>",
+            "(globalThis.__CODEX_DICTATION_CONNECT_INFO__?Promise.resolve(globalThis.__CODEX_DICTATION_CONNECT_INFO__):${call}(${signal}.signal)).then(({websocketUrl:${ws},protocols:${protocols}})=>",
+            RegexOptions.CultureInvariant);
         source = Regex.Replace(source, @"o\s*=\s*[$A-Za-z_][$\w]*\?\.dictationStreaming\s*,\s*s", "o=null,s", RegexOptions.CultureInvariant);
         // 26.1029 把原生传输换成 appServices?.dictationStreaming；置空才会走我们的 connect-info。
         source = NativeDictationTransportPattern.Replace(source, "${name}=null");
@@ -1324,21 +1348,21 @@ internal static class Program
         // 26.1111：composer 的流式开关从 streamingEnabled prop 挪到了 193594 里的 feature 判断，
         // 不钉死会退回"录音后整段上传"的旧路径，helper 收不到 WebSocket。
         source = Regex.Replace(source,
-            @"let (?<name>[$A-Za-z_][$\w]*)=(?<flag>[$A-Za-z_][$\w]*)\?\(0,(?<module>[$A-Za-z_][$\w]*)\.(?<method>[$A-Za-z_][$\w]*)\)?\([^;]{0,200}\)\?\?[^;]{0,200}:(?<fallback>[$A-Za-z_][$\w]*);(?=[\s\S]{0,800}?prepareStreaming\(""composer"")",
+            @"let (?<name>[$A-Za-z_][$\w]*)=(?<flag>[$A-Za-z_][$\w]*)\?(?:\(0,)?(?<module>[$A-Za-z_][$\w]*)\.(?<method>[$A-Za-z_][$\w]*)\)?\([^;]{0,200}\)\?\?[^;]{0,200}:(?<fallback>[$A-Za-z_][$\w]*);(?=[\s\S]{0,800}?prepareStreaming\(""composer"")",
             "let ${name}=!0;",
             RegexOptions.CultureInvariant);
         index = source.IndexOf(GlobalDictationCapabilityGate, StringComparison.Ordinal);
         if (index >= 0) source = source.Remove(index, GlobalDictationCapabilityGate.Length).Insert(index, "return{isLoading:!1,isError:!1,isCapable:!0}");
+        index = source.IndexOf(GlobalDictationCapabilityGateV2, StringComparison.Ordinal);
+        if (index >= 0) source = source.Remove(index, GlobalDictationCapabilityGateV2.Length).Insert(index, "return{isLoading:!1,isError:!1,isCapable:!0}");
         index = source.IndexOf(ChatGptDictationCapabilityGate, StringComparison.Ordinal);
         if (index >= 0) source = source.Remove(index, ChatGptDictationCapabilityGate.Length).Insert(index, "return{isLoading:!1,isError:!1,isCapable:!0}");
         source = source.Replace(DictationFirstPartyGate, DictationFirstPartyUnlocked, StringComparison.Ordinal);
         var keepVisible = "n==null||n.configuredHotkey==null&&n.configuredToggleHotkey==null||s.isPending";
         source = source.Replace(keepVisible, "s.isPending", StringComparison.Ordinal);
         source = Regex.Replace(source, @"n\s*==\s*null\s*\|\|\s*n(?:\?\.)?configuredHotkey\s*==\s*null\s*&&\s*n(?:\?\.)?configuredToggleHotkey\s*==\s*null\s*\|\|\s*s\.isPending", "s.isPending", RegexOptions.CultureInvariant);
-        var overlayStatus = "m(e.configuredHotkey!=null||e.configuredToggleHotkey!=null?`idle`:`initializing`)";
-        source = source.Replace(overlayStatus, "m(`idle`)", StringComparison.Ordinal);
         source = Regex.Replace(source,
-            @"(?<setter>[$A-Za-z_][$\w]*)\(e\.configuredHotkey!=null\|\|e\.configuredToggleHotkey!=null\?`idle`:`initializing`\)",
+            @"(?<setter>[$A-Za-z_][$\w]*)\((?:e\.configuredHotkey!=null\|\|e\.configuredToggleHotkey!=null|null!=e\.configuredHotkey\|\|null!=e\.configuredToggleHotkey)\?[`""]idle[`""]:[`""]initializing[`""]\)",
             "${setter}(`idle`)", RegexOptions.CultureInvariant);
         const string keepVisibleMutation = "m=e=>{s.mutate({keepVisible:e})}";
         const string keepVisibleFallback = "m=e=>{let t=G(`global-dictation-hotkey-state`);i.setQueryData(t,{...(n??{}),keepVisible:e});s.mutate({keepVisible:e})}";
@@ -1354,6 +1378,7 @@ internal static class Program
         source.Contains(DictationCapabilityGate, StringComparison.Ordinal) ||
         source.Contains(DictationAuthGate, StringComparison.Ordinal) ||
         source.Contains(GlobalDictationCapabilityGate, StringComparison.Ordinal) ||
+        source.Contains(GlobalDictationCapabilityGateV2, StringComparison.Ordinal) ||
         source.Contains(ChatGptDictationCapabilityGate, StringComparison.Ordinal) ||
         source.Contains(DictationFirstPartyGate, StringComparison.Ordinal);
 
@@ -1880,6 +1905,26 @@ internal static class Program
         var composerStreamingFlagSource = "let t=e$?(0,s._s)(eH,D,x)??eH.get(s.F,null!=a.chatgpt):eB;";
         if (!PatchDictationSource(composerStreamingFlagSource).Contains("let t=!0;", StringComparison.Ordinal))
             throw new Exception("Codex composer streaming rollout gate is invalid.");
+        var latestComposerStreamingFlag = "let r=eT?m._(eR,Y,Z)??eR.get(m.F,null!=S.chatgpt):eI;if(r)try{e4.current=j.prepareStreaming(\"composer\",en)";
+        if (!PatchDictationSource(latestComposerStreamingFlag).Contains("let r=!0;", StringComparison.Ordinal))
+            throw new Exception("Codex 26.1215 composer streaming rollout gate is invalid.");
+        var latestConnectSource = "g.O(s.signal).then(({websocketUrl:t,protocols:n})=>new WebSocket(t,n))";
+        var patchedLatestConnect = PatchDictationSource(latestConnectSource);
+        if (!patchedLatestConnect.Contains("Promise.resolve(globalThis.__CODEX_DICTATION_CONNECT_INFO__)", StringComparison.Ordinal) ||
+            !patchedLatestConnect.Contains("websocketUrl:t,protocols:n", StringComparison.Ordinal))
+            throw new Exception("Codex 26.1215 dictation connect-info call is invalid.");
+        var latestGlobalGateSource = "let y=r.u(c.u,({get:e})=>{let{authLoading:t,authMethod:n,hasChatGptToken:r,requiresAuth:i}=e(l.P);" + GlobalDictationCapabilityGateV2 + "})";
+        var patchedLatestGlobalGate = PatchDictationSource(latestGlobalGateSource);
+        if (ContainsDictationCapabilityGate(patchedLatestGlobalGate) || !patchedLatestGlobalGate.Contains("return{isLoading:!1,isError:!1,isCapable:!0}", StringComparison.Ordinal))
+            throw new Exception("Codex 26.1215 global dictation capability gate is invalid.");
+        var latestConfigBridgeSource = "K={forHost:e=>$(e).client,async collectAppStateSnapshot(e,t){}}";
+        var patchedLatestConfigBridge = PatchDictationSource(latestConfigBridgeSource);
+        if (!patchedLatestConfigBridge.Contains("__CODEX_DICTATION_APP_SERVERS__", StringComparison.Ordinal) ||
+            !patchedLatestConfigBridge.Contains(".set(e,codexDictationClient)", StringComparison.Ordinal))
+            throw new Exception("Codex 26.1215 config client bridge patch is invalid.");
+        var latestOverlaySource = "eS(null!=e.configuredHotkey||null!=e.configuredToggleHotkey?\"idle\":\"initializing\")";
+        if (!PatchDictationSource(latestOverlaySource).Contains("eS(`idle`)", StringComparison.Ordinal))
+            throw new Exception("Codex 26.1215 dictation overlay state patch is invalid.");
         var chatGptGateSource = "nJt=W(J,({get:e})=>{if(!navigator?.mediaDevices?.getUserMedia||typeof MediaRecorder>`u`)return{isLoading:!1,isError:!1,isCapable:!1};" + ChatGptDictationCapabilityGate + "}) " + DictationFirstPartyGate + "configFeatures:[]}";
         var patchedChatGptGate = PatchDictationSource(chatGptGateSource);
         if (patchedChatGptGate.Contains("!n.disabledForWorkspace", StringComparison.Ordinal) || !patchedChatGptGate.Contains("return{isLoading:!1,isError:!1,isCapable:!0}", StringComparison.Ordinal) || !patchedChatGptGate.Contains(DictationFirstPartyUnlocked, StringComparison.Ordinal))
