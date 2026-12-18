@@ -8,7 +8,7 @@
 
 ### 当前版本
 
-首个公开版本：`v1.0.0`；当前版本：`v1.3.5`
+首个公开版本：`v1.0.0`；当前版本：`v1.3.6`
 
 `v1.3.0` 新增“豆包输入法 · 非官方 ASR”provider：移植 `yangmoling/doubaoime-asr` 的匿名设备注册、Protobuf WebSocket 和 Opus 20 ms 帧协议，并参考 `gfreezy/DoubaoASR` 的每会话关闭连接与 VAD 分段处理。无需填写 API Key，首次使用会在 `%APPDATA%\CodexDictation\doubao-ime.json` 缓存设备与 token；协议非官方，可能随时失效，首字通常约 1 秒，且该协议没有词典/hotword 字段。
 

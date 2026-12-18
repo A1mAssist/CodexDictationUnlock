@@ -638,16 +638,40 @@ internal static class Program
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         budget.CancelAfter(maxWait);
         var token = budget.Token;
+        // The window manager keeps bootstrapping after the frame reports load;
+        // reloading during that window aborts its loadURL and the app exits.
+        // Wait until the app shell has rendered and the route has held still.
+        const string probe = "JSON.stringify({ready:document.readyState==='complete',booted:(()=>{const r=document.getElementById('root');return !r||r.childElementCount>0;})(),href:location.href})";
+        var stableHref = "";
+        var stableChecks = 0;
         while (!token.IsCancellationRequested)
         {
             try
             {
-                await SendCdpAsync(socket, 11, "Runtime.evaluate", new { expression = "document.readyState", returnByValue = true }, token);
-                if ((await WaitForCdpResponseAsync(socket, 11, token))["result"]?["result"]?["value"]?.GetValue<string>() == "complete")
+                await SendCdpAsync(socket, 11, "Runtime.evaluate", new { expression = probe, returnByValue = true }, token);
+                var raw = (await WaitForCdpResponseAsync(socket, 11, token))["result"]?["result"]?["value"]?.GetValue<string>() ?? "";
+                JsonNode? state = null;
+                try { state = JsonNode.Parse(raw); } catch (JsonException) { }
+                var ready = state?["ready"]?.GetValue<bool>() == true;
+                var booted = state?["booted"]?.GetValue<bool>() == true;
+                var href = state?["href"]?.GetValue<string>() ?? "";
+                if (ready && booted && href.Length > 0)
                 {
-                    // readyState=complete 与 did-finish-load 几乎同时，留一点余量让客户端那次 loadURL 结算。
-                    await Task.Delay(500, token);
-                    return;
+                    if (href == stableHref)
+                    {
+                        stableChecks += 1;
+                        if (stableChecks >= 8) return;
+                    }
+                    else
+                    {
+                        stableHref = href;
+                        stableChecks = 0;
+                    }
+                }
+                else
+                {
+                    stableHref = "";
+                    stableChecks = 0;
                 }
             }
             catch (OperationCanceledException) { break; }
